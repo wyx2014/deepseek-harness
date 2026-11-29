@@ -2417,3 +2417,26 @@ it('disables native product events for a disabled Desktop launch', async () => {
   expect(harness.analytics).not.toHaveBeenCalled()
   harness.analyticsEnabled = true
 })
+
+it('uses TPCOWORK_APP_VERSION for About panels and Host propagation without altering DSH_CLIENT_VERSION', async () => {
+  vi.stubEnv('TPCOWORK_APP_VERSION', '0.1.0-rc.68')
+  await import('../src/main.ts')
+  await harness.preparing.promise
+  harness.prepared.resolve()
+  const boot = invoke(DESKTOP_IPC.boot)
+  await harness.hostStarted.promise
+  harness.hosts[0]!.ready.resolve()
+  await Promise.all([boot, harness.navigated.promise])
+  expect(harness.app.setAboutPanelOptions).toHaveBeenCalledWith(expect.objectContaining({
+    applicationName: 'TP Cowork',
+    applicationVersion: '0.1.0-rc.68',
+  }))
+  expect(harness.hosts[0]!.environment?.DSH_CLIENT_VERSION).toBe('1.2.3')
+  expect(harness.hosts[0]!.environment?.TPCOWORK_APP_VERSION).toBe('0.1.0-rc.68')
+  const [about] = applicationMenuItems()
+  ;(about!.click as () => void)()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(showAboutWindow).toHaveBeenLastCalledWith(harness.windows[0], expect.objectContaining({
+    heading: ['TP Cowork', 'Version V0.1.0-rc.68'],
+  }), expect.any(String), 'en')
+})

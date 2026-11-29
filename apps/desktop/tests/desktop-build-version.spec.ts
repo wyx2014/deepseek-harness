@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import {
   DESKTOP_BUILD_VERSION_ENV,
+  DESKTOP_PRODUCT_VERSION_ENV,
   desktopBuildVersionPrefix,
   resolveDesktopBuildVersion,
+  resolveDesktopProductVersion,
   validateDesktopBuildVersion,
 } from '../scripts/desktop-build-version.mjs'
 
@@ -62,4 +64,22 @@ describe('desktop build version', () => {
     'opens %s build versions with %s', (productVersion, prefix) => {
       expect(desktopBuildVersionPrefix(productVersion)).toBe(prefix)
     })
+
+  it('uses DSH_DESKTOP_PRODUCT_VERSION only when a product config is selected', () => {
+    expect(resolveDesktopProductVersion({
+      DSH_DESKTOP_PRODUCT_CONFIG: '/product/desktop-product.json',
+      [DESKTOP_PRODUCT_VERSION_ENV]: 'v0.1.0-rc.68',
+    }, PRERELEASE)).toBe('0.1.0-rc.68')
+    expect(resolveDesktopProductVersion({
+      [DESKTOP_PRODUCT_VERSION_ENV]: '0.1.0-rc.68',
+    }, PRERELEASE)).toBe(PRERELEASE)
+    expect(resolveDesktopProductVersion({
+      DSH_DESKTOP_PRODUCT_CONFIG: '/product/desktop-product.json',
+      [DESKTOP_PRODUCT_VERSION_ENV]: '  ',
+    }, PRERELEASE)).toBe(PRERELEASE)
+    expect(() => resolveDesktopProductVersion({
+      DSH_DESKTOP_PRODUCT_CONFIG: '/product/desktop-product.json',
+      [DESKTOP_PRODUCT_VERSION_ENV]: '0.1.0-rc.68+build1',
+    }, PRERELEASE)).toThrow(/build metadata/u)
+  })
 })

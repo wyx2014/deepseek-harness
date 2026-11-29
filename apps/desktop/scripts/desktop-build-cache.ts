@@ -17,7 +17,13 @@ import { join, relative, resolve, sep } from 'node:path'
 export const DESKTOP_BUILD_CACHE_ENV = 'DSH_DESKTOP_BUILD_CACHE_DIR'
 
 /** Values that change on every run or only configure signing, so they never invalidate the build. */
-const VOLATILE_ENV = /^(?:DSH_DESKTOP_BUILD_VERSION|DSH_DESKTOP_PACKAGING_RUN_DIR|DSH_DESKTOP_BUILD_CACHE_DIR|DSH_DESKTOP_WINDOWS_.*)$/u
+const VOLATILE_ENV = new RegExp(`^(?:${[
+  'DSH_DESKTOP_BUILD_VERSION',
+  'DSH_DESKTOP_PRODUCT_VERSION',
+  'DSH_DESKTOP_PACKAGING_RUN_DIR',
+  'DSH_DESKTOP_BUILD_CACHE_DIR',
+  'DSH_DESKTOP_WINDOWS_.*',
+].join('|')})$`, 'u')
 const SECRET_ENV = /KEY|SECRET|TOKEN|PASSWORD|PIN|APPLE_ID/iu
 
 /** Snapshot metadata written beside each archive. */

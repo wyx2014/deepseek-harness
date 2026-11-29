@@ -77,6 +77,7 @@ it('ignores per-run versions and signing credentials but never captures secrets 
   const { root, packed } = checkout()
   const key = desktopBuildCacheKey(root, 'win-x64', { DSH_DESKTOP_APP_ID: 'example' })
   expect(desktopBuildCacheKey(root, 'win-x64', { DSH_DESKTOP_APP_ID: 'example', DSH_DESKTOP_BUILD_VERSION: '1.2.3',
+    DSH_DESKTOP_PRODUCT_VERSION: '0.1.0-rc.68',
     DSH_DESKTOP_PACKAGING_RUN_DIR: '/run', DSH_DESKTOP_WINDOWS_TOKEN_PIN: 'pin', DOWNLOAD_TEST_COS_SECRET_KEY: 'secret' })).toBe(key)
   expect(desktopBuildCacheKey(root, 'mac-arm64', { DSH_DESKTOP_APP_ID: 'example' })).not.toBe(key)
   writeFileSync(join(root, '.env'), 'SECRET=1\n')

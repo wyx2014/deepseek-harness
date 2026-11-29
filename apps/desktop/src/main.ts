@@ -92,6 +92,9 @@ app.setAppLogsPath()
 function currentDesktopLocale(): ReturnType<typeof resolveDesktopLocale> {
   return resolveDesktopLocale(windowsLanguage ?? app.getLocale())
 }
+function applicationVersion(): string {
+  return process.env.TPCOWORK_APP_VERSION?.trim() || app.getVersion()
+}
 /** Quit without the task confirmation; the caller has already decided the application must stop. */
 function quitWithoutConfirmation(): void {
   skipQuitConfirmation = true
@@ -119,7 +122,7 @@ function persistCrashReport(error: unknown, source: CrashReportSource): Promise<
     ...(error instanceof DesktopHostFatalError && error.diagnostic !== undefined ? { hostDiagnostic: error.diagnostic } : {}),
     rendererConsole: rendererConsole.snapshot(),
     app: {
-      name: app.name, version: app.getVersion(), platform: process.platform, arch: process.arch,
+      name: app.name, version: applicationVersion(), platform: process.platform, arch: process.arch,
       electron: process.versions.electron, node: process.versions.node, locale: currentDesktopLocale().id,
     },
     time: new Date(),
@@ -399,7 +402,7 @@ async function main(): Promise<void> {
     const messages = locale.messages
     await showAboutWindow(currentDialogWindow(), {
       title: messages.aboutMenu,
-      heading: [messages.aboutProduct, formatDesktopMessage(messages.aboutVersion, { version: app.getVersion() })],
+      heading: [messages.aboutProduct, formatDesktopMessage(messages.aboutVersion, { version: applicationVersion() })],
       note: formatDesktopMessage(messages.aboutCopyright, { year: String(new Date().getFullYear()) }),
       ok: messages.updateAcknowledge,
     }, noticeIconPath, locale.id)
@@ -481,8 +484,13 @@ async function main(): Promise<void> {
     () => locale.id === 'zh-CN' ? 'zh_CN' : 'en_US', process.platform === 'win32' ? 'win32' : 'darwin')
   const backend = new DesktopBackendController((onFailure) => {
     const hostInspectPort = developmentHostInspectPort(development)
+    const appVersion = process.env.TPCOWORK_APP_VERSION?.trim() || (app.isPackaged ? app.getVersion() : undefined)
     const host = new DesktopHostProcess(resources.node, resources.dsh, activeProject,
-      hostInspectPort, { ...hostEnvironment, DSH_CLIENT_VERSION: desktopClientVersion() }, onFailure,
+      hostInspectPort, {
+        ...hostEnvironment,
+        DSH_CLIENT_VERSION: desktopClientVersion(),
+        ...(appVersion !== undefined && appVersion !== '' ? { TPCOWORK_APP_VERSION: appVersion } : {}),
+      }, onFailure,
       primaryRuntime,
       resources, (next) => { platformView.setSession(next) }, browserPlugin)
     return {
@@ -1002,7 +1010,7 @@ async function main(): Promise<void> {
     : join(process.resourcesPath, 'icon.png')
   app.setAboutPanelOptions({
     applicationName: 'TP Cowork',
-    applicationVersion: app.getVersion(),
+    applicationVersion: applicationVersion(),
     // The release has no separate build number; omit Electron's bundle version.
     version: '',
     copyright: '',

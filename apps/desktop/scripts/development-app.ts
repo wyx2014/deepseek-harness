@@ -17,6 +17,8 @@ export interface DevelopmentAppOptions {
   readonly rendererPort: number
   readonly hostPort: number
   readonly openDevtools: string
+  /** Optional product version embedded into the generated bundle and launcher environment. */
+  readonly appVersion?: string
 }
 
 function quote(value: string): string { return `'${value.replaceAll("'", "'\\''")}'` }
@@ -45,6 +47,9 @@ export function prepareDevelopmentApp(options: DevelopmentAppOptions): string {
       CFBundleDisplayName: 'TP Cowork',
       CFBundleExecutable: 'HarnessDev',
       CFBundleURLTypes: [{ CFBundleURLName: 'TP Cowork', CFBundleURLSchemes: ['dsh'], CFBundleTypeRole: 'Viewer' }],
+      ...(options.appVersion !== undefined && options.appVersion !== ''
+        ? { CFBundleShortVersionString: options.appVersion, CFBundleVersion: options.appVersion }
+        : {}),
     }
     for (const [key, value] of Object.entries(values)) {
       execFileSync('/usr/bin/plutil', ['-replace', key, '-json', JSON.stringify(value), plist])
@@ -71,6 +76,7 @@ export function developmentLauncher(options: DevelopmentAppOptions, bundle: stri
     DSH_DESKTOP_HOST_INSPECT_PORT: String(options.hostPort),
     DSH_DESKTOP_OPEN_DEVTOOLS: options.openDevtools,
     ELECTRON_ENABLE_LOGGING: '1',
+    ...(options.appVersion !== undefined && options.appVersion !== '' ? { TPCOWORK_APP_VERSION: options.appVersion } : {}),
   }
   const args = [
     join(bundle, 'Contents', 'MacOS', 'Electron'),

@@ -24,4 +24,10 @@ it.skipIf(process.platform === 'win32')('passes literal workspace paths and cold
   const result = execFileSync('/bin/sh', [launcher, '--test-launch-argument'], { encoding: 'utf8', env: environment })
   expect(result.trimEnd().split('\n')).toEqual([home, '1', '0', primaryRuntimeDir, '--inspect=127.0.0.1:9229',
     '--remote-debugging-port=9222', `--user-data-dir=${join(root, 'browser data')}`, root, '--test-launch-argument'])
+
+  writeFileSync(binary, '#!/bin/sh\nprintf "%s\\n" "$TPCOWORK_APP_VERSION"\n', { mode: 0o755 })
+  writeFileSync(launcher, developmentLauncher({ electron: binary, appRoot: root, directory: root,
+    home, userData: join(root, 'browser data'), primaryRuntimeDir,
+    mainPort: 9229, rendererPort: 9222, hostPort: 9230, openDevtools: '0', appVersion: '0.1.0-rc.68' }, bundle))
+  expect(execFileSync('/bin/sh', [launcher], { encoding: 'utf8', env: environment }).trimEnd()).toBe('0.1.0-rc.68')
 })

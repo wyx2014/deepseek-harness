@@ -58,7 +58,16 @@ async function runPackageScript(script: string, cwd: string): Promise<void> {
   await run(process.execPath, [packageManager, 'run', script], cwd)
 }
 
-async function launchElectron(): Promise<void> {
+function readDevelopmentAppVersion(productDir: string): string | undefined {
+  const fromEnv = process.env.TPCOWORK_APP_VERSION?.trim()
+  if (fromEnv !== undefined && fromEnv !== '') return fromEnv
+  const manifestPath = join(productDir, 'package.json')
+  if (!existsSync(manifestPath)) return undefined
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as PackageManifest
+  return typeof manifest.version === 'string' && manifest.version.trim() !== '' ? manifest.version.trim() : undefined
+}
+
+async function launchElectron(appVersion?: string): Promise<void> {
   const require = createRequire(import.meta.url)
   const electron: unknown = require('electron')
   if (typeof electron !== 'string') throw new Error('desktop development: electron executable is unavailable')
@@ -75,13 +84,15 @@ async function launchElectron(): Promise<void> {
     DSH_DESKTOP_HOST_INSPECT_PORT: String(hostPort),
     DSH_DESKTOP_OPEN_DEVTOOLS: process.env.DSH_DESKTOP_OPEN_DEVTOOLS ?? '1',
     ELECTRON_ENABLE_LOGGING: process.env.ELECTRON_ENABLE_LOGGING ?? '1',
+    ...(appVersion === undefined ? {} : { TPCOWORK_APP_VERSION: appVersion }),
   }
   console.log(`desktop development: DSH_HOME=${home}`)
   console.log(`desktop development: userData=${userData}`)
   console.log(`desktop development: inspectors main=${String(mainPort)}, renderer=${String(rendererPort)}, host=${String(hostPort)}`)
   if (process.platform === 'darwin') {
     const executable = prepareDevelopmentApp({ electron, appRoot: APP_ROOT, directory: DEVELOPMENT_ROOT, home, userData, primaryRuntimeDir,
-      mainPort, rendererPort, hostPort, openDevtools: environment.DSH_DESKTOP_OPEN_DEVTOOLS! })
+      mainPort, rendererPort, hostPort, openDevtools: environment.DSH_DESKTOP_OPEN_DEVTOOLS!,
+      ...(appVersion === undefined ? {} : { appVersion }) })
     await run(executable, [], APP_ROOT, environment)
     return
   }
@@ -159,7 +170,7 @@ async function main(): Promise<void> {
     console.log('desktop development: preparing interpreters and Office resources')
     await preparePrimaryRuntime()
   }
-  await launchElectron()
+  await launchElectron(readDevelopmentAppVersion(product))
 }
 
 await main().catch((error: unknown) => {

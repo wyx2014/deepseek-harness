@@ -22,6 +22,20 @@ describe('installer preparation preserves application dependencies', () => {
     expect(config.win.forceCodeSigning).toBe(false)
     expect(() => createElectronBuilderConfig({ ...env, DSH_DESKTOP_UNSIGNED: '0' }, 'win32', 'x64')).toThrow(/unsigned Windows or Linux product/u)
   })
+  it('writes extraMetadata.version from DSH_DESKTOP_PRODUCT_VERSION and extends build versions from it', async () => {
+    const { createElectronBuilderConfig } = await import('../scripts/electron-builder-config.mjs')
+    const base = {
+      DSH_DESKTOP_APP_ID: 'com.example.product',
+      DSH_DESKTOP_UNSIGNED: '1',
+      DSH_DESKTOP_STANDALONE: '1',
+      DSH_DESKTOP_PRODUCT_CONFIG: '/product/desktop-product.json',
+      DSH_DESKTOP_PRODUCT_VERSION: '0.1.0-rc.68',
+    }
+    const winRelease = createElectronBuilderConfig(base, 'win32', 'x64')
+    expect(winRelease.extraMetadata.version).toBe('0.1.0-rc.68')
+    const linuxAuto = createElectronBuilderConfig({ ...base, DSH_DESKTOP_BUILD_VERSION: '0.1.0-rc.68.20261129.1.1' }, 'linux', 'x64')
+    expect(linuxAuto.extraMetadata.version).toBe('0.1.0-rc.68.20261129.1.1')
+  })
   it('builds standalone Linux without a policy service and keeps product Python outside ASAR', async () => {
     const { createElectronBuilderConfig } = await import('../scripts/electron-builder-config.mjs')
     const env = { DSH_DESKTOP_APP_ID: 'com.example.product', DSH_DESKTOP_UNSIGNED: '1',

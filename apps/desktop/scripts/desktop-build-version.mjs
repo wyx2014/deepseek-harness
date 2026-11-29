@@ -28,6 +28,9 @@ import { parse } from 'semver'
 /** Environment variable that carries the build version through one packaging and upload run. */
 export const DESKTOP_BUILD_VERSION_ENV = 'DSH_DESKTOP_BUILD_VERSION'
 
+/** Environment variable that carries a bundled product's own semantic version. */
+export const DESKTOP_PRODUCT_VERSION_ENV = 'DSH_DESKTOP_PRODUCT_VERSION'
+
 /** Prerelease field that opens a test build's suffix on a stable product version. */
 const STABLE_TEST_FIELD = 'test'
 
@@ -90,6 +93,19 @@ export function resolveDesktopBuildVersion(env, productVersion) {
   const buildVersion = env[DESKTOP_BUILD_VERSION_ENV]?.trim()
   if (buildVersion === undefined || buildVersion === '') return productVersion
   return validateDesktopBuildVersion(buildVersion, productVersion)
+}
+
+/**
+ * Resolve the product version declared for a packaged desktop product.
+ * @param {NodeJS.ProcessEnv} env - Packaging environment.
+ * @param {string} fallbackVersion - Runtime manifest version used when no product override applies.
+ * @returns {string} Validated product version when `DSH_DESKTOP_PRODUCT_CONFIG` and override are set, otherwise fallback.
+ */
+export function resolveDesktopProductVersion(env, fallbackVersion) {
+  const productConfig = env.DSH_DESKTOP_PRODUCT_CONFIG?.trim()
+  const override = env[DESKTOP_PRODUCT_VERSION_ENV]?.trim()
+  if (!productConfig || override === undefined || override === '') return fallbackVersion
+  return parseVersion(override, 'product version').version
 }
 
 /**
