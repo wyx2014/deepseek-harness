@@ -20,6 +20,7 @@ import {
   shell,
   type IpcMainInvokeEvent,
   type MenuItemConstructorOptions,
+  type NativeImage,
 } from 'electron'
 import { resolveDesktopPaths } from './paths.ts'
 import { DesktopProjectManager } from './project-manager.ts'
@@ -213,13 +214,28 @@ function platformLoginUrl(authorizeUrl: string): string {
   return url.href
 }
 
-function createWindow(preload: string, show = false, primary = false): BrowserWindow {
+/** Edge of the Linux X11 window icon (_NET_WM_ICON): sharp on HiDPI while staying well below X11 property limits. */
+const LINUX_WINDOW_ICON_SIZE = 256
+
+/** Load the scaled product icon for Linux X11 windows, where Electron does not read an executable-embedded icon. */
+function linuxWindowIcon(iconPath: string): NativeImage | undefined {
+  if (process.platform !== 'linux') return undefined
+  const image = nativeImage.createFromPath(iconPath)
+  if (image.isEmpty()) {
+    console.warn(`desktop window icon: missing or unreadable (${iconPath})`)
+    return undefined
+  }
+  return image.resize({ width: LINUX_WINDOW_ICON_SIZE, height: LINUX_WINDOW_ICON_SIZE, quality: 'best' })
+}
+
+function createWindow(preload: string, show = false, primary = false, icon?: NativeImage): BrowserWindow {
   const window = new BrowserWindow({
     width: 1280,
     height: 820,
     minWidth: 520,
     minHeight: 600,
     show,
+    ...(icon === undefined ? {} : { icon }),
     ...(usesCaptionOverlay() && primary ? {
       titleBarStyle: 'hidden' as const,
       titleBarOverlay: { height: WINDOWS_TITLEBAR_HEIGHT, color: chromeFallbackFill(),
@@ -398,6 +414,8 @@ async function main(): Promise<void> {
   // Copy comes from the same locale as the update prompts so the dialog
   // chrome and its content never mix languages.
   const noticeIconPath = development ? join(app.getAppPath(), 'resources', 'icon-windows.png') : join(process.resourcesPath, 'icon.png')
+  const linuxIconPath = development ? join(app.getAppPath(), 'resources', 'icon.png') : join(process.resourcesPath, 'icon.png')
+  const windowIcon = linuxWindowIcon(linuxIconPath)
   const showAbout = async (): Promise<void> => {
     const messages = locale.messages
     await showAboutWindow(currentDialogWindow(), {
@@ -1074,7 +1092,7 @@ async function main(): Promise<void> {
     try {
       tray = new DesktopTray({
         ...(process.platform === 'linux'
-          ? { iconPath: development ? join(app.getAppPath(), 'resources', 'icon.png') : join(process.resourcesPath, 'icon.png'), size: LINUX_TRAY_ICON_SIZE }
+          ? { iconPath: linuxIconPath, size: LINUX_TRAY_ICON_SIZE }
           : { iconPath: trayIconPath }),
         locale: currentDesktopLocale, open: () => { focusPrimaryWindow() }, quit: () => { app.quit() } })
     } catch (error) { console.warn('desktop tray: unavailable', error) }
@@ -1153,7 +1171,7 @@ async function main(): Promise<void> {
     }
   }
   const createMainWindow = (): BrowserWindow => {
-    const window = createWindow(appPreload, false, true)
+    const window = createWindow(appPreload, false, true, windowIcon)
     mainWindow = window
     browserGuests.bind(window, (guest, name) => shortcuts.attachGuest(window, guest, name))
     shortcuts.attach(window)
@@ -1263,7 +1281,7 @@ async function main(): Promise<void> {
           return { ok: true }
         },
         skip: enterWorkspace,
-      })
+      }, windowIcon)
       const window = welcomeWindow
       window.once('closed', () => {
         void welcomeBackend?.account.state().then((state) => {

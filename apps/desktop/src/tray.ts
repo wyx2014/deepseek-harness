@@ -29,7 +29,11 @@ export class DesktopTray {
   /** @param options - Icon path, locale reader, and the open and quit actions. */
   constructor(private readonly options: DesktopTrayOptions) {
     const image = nativeImage.createFromPath(options.iconPath)
-    const tray = new Tray(options.size === undefined ? image : image.resize({ width: options.size, height: options.size, quality: 'best' }))
+    if (image.isEmpty()) console.warn(`desktop tray: icon is missing or unreadable (${options.iconPath})`)
+    const icon = !image.isEmpty() && options.size !== undefined
+      ? image.resize({ width: options.size, height: options.size, quality: 'best' })
+      : image
+    const tray = new Tray(icon)
     this.tray = tray
     tray.on('click', () => { options.open() })
     this.relabel()

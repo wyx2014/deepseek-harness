@@ -1,5 +1,5 @@
 /** Product notice card shared by About and the first-close tray notice. */
-import { BrowserWindow } from 'electron'
+import { BrowserWindow, nativeImage } from 'electron'
 import { readFile } from 'node:fs/promises'
 
 /** Copy supplied by the shell locale; nothing here comes from a product document. */
@@ -73,11 +73,19 @@ addEventListener('keydown', (event) => { if (event.key === 'Enter') confirm(); e
 export async function showAboutWindow(
   parent: BrowserWindow | undefined, copy: AboutWindowCopy, iconPath: string, locale: string,
 ): Promise<boolean> {
-  const icon = await readFile(iconPath).then(data => `data:image/png;base64,${data.toString('base64')}`, () => undefined)
+  const iconBytes = await readFile(iconPath).catch(() => undefined)
+  const icon = iconBytes === undefined ? undefined : `data:image/png;base64,${iconBytes.toString('base64')}`
+  const windowIcon = process.platform === 'linux' && iconBytes !== undefined
+    ? (() => {
+      const image = nativeImage.createFromBuffer(iconBytes)
+      return image.isEmpty() ? undefined : image.resize({ width: 256, height: 256, quality: 'best' })
+    })()
+    : undefined
   const modal = parent !== undefined && !parent.isDestroyed()
   const window = new BrowserWindow({
     width: WIDTH, height: HEIGHT, ...(modal ? { parent, modal: true } : {}), frame: false, resizable: false, minimizable: false,
     maximizable: false, fullscreenable: false, show: false, title: copy.title, skipTaskbar: modal,
+    ...(windowIcon === undefined ? {} : { icon: windowIcon }),
     webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
   })
   window.setMenuBarVisibility(false)

@@ -75,6 +75,13 @@ describe('desktop welcome window', () => {
     }
   })
 
+  it('forwards an explicit window icon into welcomeWindowOptions when supplied', () => {
+    const icon = { id: 'linux-icon' } as unknown as Electron.NativeImage
+    const options = welcomeWindowOptions('linux', resolveDesktopLocale('en'), icon)
+    expect(options.icon).toBe(icon)
+    expect(welcomeWindowOptions('linux', resolveDesktopLocale('en'))).not.toHaveProperty('icon')
+  })
+
   it('waits for its local document and blocks renderer navigation', async () => {
     const window = createWindow()
     const loaded = Promise.withResolvers<undefined>()

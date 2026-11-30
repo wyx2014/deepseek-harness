@@ -143,6 +143,8 @@ export function createElectronBuilderConfig(
     extraMetadata: {
       ...(env.DSH_DESKTOP_PRODUCT_NAME === undefined ? {} : { productName }),
       dshDesktopAppId: appId,
+      // Electron derives Linux WM_CLASS and Wayland app_id from desktopName; align it with the installed .desktop file.
+      ...(resolvedPlatform === 'linux' ? { desktopName: `${artifactPrefix}.desktop` } : {}),
       // deb and rpm record a project homepage; without one electron-builder falls back to the GitHub remote.
       ...(env.DSH_DESKTOP_HOMEPAGE === undefined ? {} : { homepage: env.DSH_DESKTOP_HOMEPAGE }),
       dshDesktopUpdateChannel: update?.channel ?? 'nightly',
@@ -280,12 +282,13 @@ export function createElectronBuilderConfig(
       // A directory of NxN.png renditions installs one hicolor icon per standard size; a lone 1024px PNG lands in a
       // size Kylin's icon theme never looks up, leaving the menu entry without an icon.
       icon: existsSync(linuxIcons) ? linuxIcons : fileURLToPath(new URL('../resources/icon-macos.png', import.meta.url)),
-      // A stable lowercase name keeps Exec, Icon and the hicolor icon file aligned; a scoped package name does not.
+      // A stable lowercase name keeps Exec, Icon, StartupWMClass, desktopName and the hicolor icon aligned;
+      // Electron 43+ derives WM_CLASS and Wayland app_id from package.json desktopName rather than productName.
       executableName: artifactPrefix,
+      syncDesktopName: true,
       synopsis: displayName,
       maintainer: env.DSH_DESKTOP_LINUX_MAINTAINER ?? productName,
-      // Electron reports the product name as the window class, so StartupWMClass keeps it to group windows correctly.
-      desktop: { entry: { Name: displayName, StartupWMClass: productName } },
+      desktop: { entry: { Name: displayName, StartupWMClass: artifactPrefix } },
     },
     // The stock scripts plus a desktop shortcut for each user, which Kylin users expect after installing a package.
     deb: { packageName: artifactPrefix,

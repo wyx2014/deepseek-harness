@@ -64,7 +64,8 @@ describe('installer preparation preserves application dependencies', () => {
     }
     expect(config.extraMetadata.homepage).toBe('https://example.com/cowork')
     expect(config.linux).toMatchObject({ target: ['AppImage', 'deb', 'rpm'], executableName: 'example-cowork',
-      maintainer: 'Example Cowork', desktop: { entry: { Name: 'Example Cowork' } } })
+      syncDesktopName: true, maintainer: 'Example Cowork',
+      desktop: { entry: { Name: 'Example Cowork', StartupWMClass: 'example-cowork' } } })
     // Product branding supplies a per-size icon directory; an unbranded checkout falls back to the single PNG.
     if (existsSync(new URL('../resources/linux-icons', import.meta.url))) expect(config.linux.icon).toMatch(/linux-icons$/u)
     else expect(readFileSync(config.linux.icon)).toEqual(readFileSync(new URL('../resources/icon-macos.png', import.meta.url)))
@@ -73,14 +74,16 @@ describe('installer preparation preserves application dependencies', () => {
     expect(config.deb.afterRemove).toMatch(/linux-after-remove\.sh$/u)
     expect(config.rpm).toEqual({ packageName: 'example-cowork', fpm: ['-d', 'mesa-libgbm', '-d', 'alsa-lib'] })
   }, 30_000)
-  it('shows a Linux display name in the menu while the product name keeps the data folder and window class', async () => {
+  it('shows a Linux display name in the menu while aligning desktopName and StartupWMClass with the executable', async () => {
     const { createElectronBuilderConfig } = await import('../scripts/electron-builder-config.mjs')
     const env = { DSH_DESKTOP_APP_ID: 'com.example.product', DSH_DESKTOP_UNSIGNED: '1', DSH_DESKTOP_STANDALONE: '1',
       DSH_DESKTOP_PRODUCT_CONFIG: '/product/desktop-product.json', DSH_DESKTOP_PRODUCT_NAME: 'Example Cowork Linux',
       DSH_DESKTOP_ARTIFACT_PREFIX: 'example-cowork-linux', DSH_DESKTOP_DISPLAY_NAME: 'Example Cowork' }
     const config = createElectronBuilderConfig(env, 'linux', 'x64')
     expect(config.productName).toBe('Example Cowork Linux')
-    expect(config.linux.desktop.entry).toEqual({ Name: 'Example Cowork', StartupWMClass: 'Example Cowork Linux' })
+    expect(config.extraMetadata.desktopName).toBe('example-cowork-linux.desktop')
+    expect(config.linux.syncDesktopName).toBe(true)
+    expect(config.linux.desktop.entry).toEqual({ Name: 'Example Cowork', StartupWMClass: 'example-cowork-linux' })
     expect(() => createElectronBuilderConfig({ ...env, DSH_DESKTOP_DISPLAY_NAME: ' ' }, 'linux', 'x64')).toThrow(/display name/u)
   })
   it.each(['linux-after-install.sh', 'linux-after-remove.sh'])('%s uses only macros electron-builder defines and parses as bash', async (name) => {

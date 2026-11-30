@@ -107,7 +107,7 @@ const harness = await vi.hoisted(async () => {
     readonly setTitleBarOverlay = vi.fn()
     readonly setVibrancy = vi.fn()
     readonly setBackgroundColor = vi.fn()
-    constructor(readonly options: { show: boolean; modal?: boolean }) {
+    constructor(readonly options: { show: boolean; modal?: boolean; icon?: unknown }) {
       super(); if (windowFailure !== undefined) throw windowFailure; windows.push(this)
     }
     isDestroyed() { return this.destroyed }
@@ -304,7 +304,7 @@ vi.mock('electron', () => ({
   protocol: { registerSchemesAsPrivileged: vi.fn(), handle: harness.protocolHandle },
   powerMonitor: harness.powerMonitor,
   Tray: harness.FakeTray,
-  nativeImage: { createFromPath: (path: string) => ({ path,
+  nativeImage: { createFromPath: (path: string) => ({ path, isEmpty: () => false,
     resize: (options: { width: number; height: number }) => ({ path, width: options.width, height: options.height }) }) },
 }))
 vi.mock('../src/background-notice.ts', () => ({ DesktopBackgroundNotice: class {
@@ -1308,10 +1308,11 @@ describe('desktop main startup', () => {
     expect(harness.trays[0]!.setContextMenu.mock.calls.length).toBe(relabels + 1)
   })
 
-  it('closes to a tray on Linux too, with the product icon at tray size', async () => {
+  it('closes to a tray on Linux too, with the product icon on both the window and tray', async () => {
     vi.stubGlobal('process', { ...process, platform: 'linux', arch: 'x64', resourcesPath: 'desktop-test-resources' })
     const host = await readyWorkspace()
     const window = harness.windows[0]!
+    expect(window.options.icon).toEqual({ path: join('desktop-test-resources', 'icon.png'), width: 256, height: 256 })
     expect(harness.trays).toHaveLength(1)
     expect(harness.trays[0]!.image).toEqual({ path: join('desktop-test-resources', 'icon.png'), width: 64, height: 64 })
     expect(harness.backgroundNotice.markerPath).toBe(join(harness.app.getPath('userData'), 'background-close-confirmed'))

@@ -18,6 +18,7 @@ export interface DesktopElectronBuilderConfig {
   readonly extraMetadata: {
     readonly dshDesktopAppId: string
     readonly productName?: string
+    readonly desktopName?: string
     readonly homepage?: string
     readonly version?: string
   }
@@ -62,6 +63,7 @@ export interface DesktopElectronBuilderConfig {
     readonly target: readonly ['AppImage', 'deb', 'rpm']
     readonly icon: string
     readonly executableName: string
+    readonly syncDesktopName: true
     readonly synopsis: string
     readonly maintainer: string
     readonly desktop: { readonly entry: { readonly Name: string; readonly StartupWMClass: string } }

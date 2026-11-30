@@ -1,6 +1,6 @@
 import type { MenuItemConstructorOptions } from 'electron'
 import { afterEach, expect, it, vi } from 'vitest'
-import { resolveDesktopLocale } from '../src/locale.ts'
+import { resolveDesktopLocale, en, zh } from '../src/locale.ts'
 import { DesktopTray } from '../src/tray.ts'
 
 const native = await vi.hoisted(async () => {
@@ -15,7 +15,7 @@ const native = await vi.hoisted(async () => {
   const menus: MenuItemConstructorOptions[][] = []
   return {
     trays, FakeTray, menus,
-    createFromPath: vi.fn((path: string) => ({ path,
+    createFromPath: vi.fn((path: string) => ({ path, isEmpty: () => path.includes('missing'),
       resize: (options: { width: number; height: number; quality: string }) => ({ path, ...options }) })),
     buildFromTemplate: vi.fn((template: MenuItemConstructorOptions[]) => { menus.push(template); return { template } }),
   }
@@ -45,8 +45,8 @@ it('shows the application icon with its name as the tooltip and an Open / Quit m
   expect(native.createFromPath).toHaveBeenCalledWith('C:/app/resources/tray.ico')
   expect(f.native.image).toMatchObject({ path: 'C:/app/resources/tray.ico' })
   expect(f.native.image).not.toHaveProperty('width')
-  expect(f.native.setToolTip).toHaveBeenCalledWith('DeepSeek Harness')
-  expect(labels(native.menus[0]!)).toEqual(['Open DeepSeek Harness', 'separator', 'Quit DeepSeek Harness'])
+  expect(f.native.setToolTip).toHaveBeenCalledWith(en.aboutProduct)
+  expect(labels(native.menus[0]!)).toEqual([en.openApplication, 'separator', en.quitApplication])
   expect(f.native.setContextMenu).toHaveBeenCalledWith({ template: native.menus[0] })
 })
 
@@ -65,7 +65,7 @@ it('relabels the menu in the current locale and ignores relabel after disposal',
   const f = setup()
   f.setLocale('zh')
   f.tray.relabel()
-  expect(labels(native.menus[1]!)).toEqual(['打开 DeepSeek Harness', 'separator', '退出 DeepSeek Harness'])
+  expect(labels(native.menus[1]!)).toEqual([zh.openApplication, 'separator', zh.quitApplication])
   f.tray.dispose()
   f.tray.dispose()
   expect(f.native.destroy).toHaveBeenCalledOnce()
@@ -77,4 +77,17 @@ it('scales a Linux PNG icon to the requested tray size', () => {
   const tray = new DesktopTray({ iconPath: '/opt/app/resources/icon.png', size: 64, locale: () => resolveDesktopLocale('en'), open: vi.fn(), quit: vi.fn() })
   expect(native.trays[0]!.image).toEqual({ path: '/opt/app/resources/icon.png', width: 64, height: 64, quality: 'best' })
   tray.dispose()
+})
+
+it('warns without resizing when the tray icon file is missing or unreadable', () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  try {
+    const tray = new DesktopTray({ iconPath: '/opt/app/resources/missing.png', size: 64, locale: () => resolveDesktopLocale('en'), open: vi.fn(), quit: vi.fn() })
+    expect(warn).toHaveBeenCalledWith('desktop tray: icon is missing or unreadable (/opt/app/resources/missing.png)')
+    expect(native.trays[0]!.image).toMatchObject({ path: '/opt/app/resources/missing.png' })
+    expect(native.trays[0]!.image).not.toHaveProperty('width')
+    tray.dispose()
+  } finally {
+    warn.mockRestore()
+  }
 })
