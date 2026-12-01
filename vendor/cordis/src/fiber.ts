@@ -233,7 +233,7 @@ export class Fiber {
 
     if (runtime) {
       this.uid = parent.registry.counter
-      this.ctx = this.context = parent.extend({ fiber: this })
+      this.ctx = this.context = getTraceable(parent, parent).extend({ fiber: this })
 
       const injectEntries = Object.entries(this.inject)
       if (injectEntries.length) {

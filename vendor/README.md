@@ -62,6 +62,8 @@ Keep this log exhaustive — every divergence from upstream must be listed.
 
 24. **`timer/locale/{en,zh}.json` display metadata**: local English and Chinese titles and descriptions for the Settings plugin inventory. `timer/package.json` exports and publishes these locale resources.
 
+25. **`cordis/src/fiber.ts` child fiber shadow stripping**: creates each child plugin fiber's context from `getTraceable(parent, parent).extend({ fiber: this })` instead of `parent.extend({ fiber: this })`. Stripping the outer `[symbols.shadow]` attached during a traceable `Service` method call lets child plugins and nested `ctx.inject()` callbacks resolve their own injected services and logger names while keeping `parent.extend()` outside fiber creation unchanged. Covered by `packages/extensions/tool-cordis/tests/cordis-lifecycle.spec.ts` and `packages/core/scope/tests/scope.spec.ts`.
+
 ## Sync procedure
 
 To update a vendored package from upstream:

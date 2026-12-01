@@ -1,5 +1,72 @@
-import { Context, CordisError, FiberState, type Fiber } from '@deepseek-ai/cordis'
+import { Context, CordisError, FiberState, Service, type Fiber } from '@deepseek-ai/cordis'
 import { describe, expect, it } from 'vitest'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    outerShadowTest: OuterShadowService
+    otherShadowService: { readonly label: string }
+    privateShadowDep: { readonly token: string }
+  }
+}
+
+class OuterShadowService extends Service {
+  static readonly inject = ['privateShadowDep']
+
+  constructor(ctx: Context) {
+    super(ctx, 'outerShadowTest')
+  }
+
+  mountChild(onResolved: (value: string, loggerName: string) => void): {
+    fiber: Fiber & PromiseLike<Fiber>
+    injected: () => (Fiber & PromiseLike<Fiber>) | undefined
+  } {
+    let injectedFiber: (Fiber & PromiseLike<Fiber>) | undefined
+    const fiber = this.ctx.plugin({
+      name: 'nested-child',
+      apply(childCtx) {
+        injectedFiber = childCtx.inject(['otherShadowService'], (inner) => {
+          onResolved(inner.otherShadowService.label, inner.logger().name)
+        })
+      },
+    })
+    return { fiber, injected: () => injectedFiber }
+  }
+
+  mountIsolatedChild(onResolved: (value: string) => void): {
+    fiber: Fiber & PromiseLike<Fiber>
+    injected: () => (Fiber & PromiseLike<Fiber>) | undefined
+  } {
+    let injectedFiber: (Fiber & PromiseLike<Fiber>) | undefined
+    const isolated = this.ctx.isolate('otherShadowService')
+    const fiber = isolated.plugin({
+      name: 'isolated-child',
+      apply(childCtx) {
+        childCtx.provide('otherShadowService', { label: 'isolated-value' })
+        injectedFiber = childCtx.inject(['otherShadowService'], (inner) => {
+          onResolved(inner.otherShadowService.label)
+        })
+      },
+    })
+    return { fiber, injected: () => injectedFiber }
+  }
+
+  mountInterceptedChild(onLoggerName: (name: string) => void): Fiber & PromiseLike<Fiber> {
+    return this.ctx.intercept('logger', { name: 'intercepted-child' }).plugin({
+      name: 'original-child-name',
+      apply(childCtx) {
+        onLoggerName(childCtx.logger().name)
+      },
+    })
+  }
+
+  readExtendedSelf(): { token: string; loggerName: string } {
+    const extended = this.ctx.extend({ customMeta: true })
+    return {
+      token: extended.privateShadowDep.token,
+      loggerName: extended.logger().name,
+    }
+  }
+}
 
 /**
  * Direct regressions for the vendored Cordis ownership substrate used by
@@ -283,5 +350,79 @@ describe('Cordis child publication ownership', () => {
     expect(childApplyCalls).toBe(0)
     expect(child.uid).toBeNull()
     expect(child.state).toBe(FiberState.DISPOSED)
+  })
+})
+
+describe('Cordis child fiber shadow stripping', () => {
+  it('lets child plugins mounted via a traceable Service proxy resolve newly injected services without shadow hijacking', async () => {
+    const ctx = new Context()
+    const errors: unknown[] = []
+    ctx.logger.error = ((error: unknown) => { errors.push(error) }) as typeof ctx.logger.error
+
+    ctx.provide('privateShadowDep', { token: 'outer-only' })
+    ctx.provide('otherShadowService', { label: 'root-other' })
+    await ctx.plugin(OuterShadowService)
+
+    let resolvedLabel: string | undefined
+    let resolvedLoggerName: string | undefined
+    let childDisposed = false
+
+    await ctx.plugin({
+      name: 'caller-plugin',
+      inject: ['outerShadowTest'],
+      async apply(callerCtx) {
+        const child = callerCtx.outerShadowTest.mountChild((label, loggerName) => {
+          resolvedLabel = label
+          resolvedLoggerName = loggerName
+        })
+        child.fiber.ctx.effect(() => () => { childDisposed = true }, 'child-cleanup')
+        await child.fiber
+        await child.injected()
+        await child.fiber.dispose()
+      },
+    })
+
+    expect(resolvedLabel).toBe('root-other')
+    expect(resolvedLoggerName).toBe('nested-child')
+    expect(childDisposed).toBe(true)
+    expect(errors).toEqual([])
+    await ctx.fiber.dispose()
+  })
+
+  it('preserves shadow semantics for non-fiber ctx.extend() and keeps isolate/intercept intact for child fibers', async () => {
+    const ctx = new Context()
+    const errors: unknown[] = []
+    ctx.logger.error = ((error: unknown) => { errors.push(error) }) as typeof ctx.logger.error
+
+    ctx.provide('privateShadowDep', { token: 'secret-token' })
+    ctx.provide('otherShadowService', { label: 'root-other' })
+    await ctx.plugin(OuterShadowService)
+
+    let extendedInfo: { token: string; loggerName: string } | undefined
+    let isolatedLabel: string | undefined
+    let interceptedLoggerName: string | undefined
+
+    await ctx.plugin({
+      name: 'caller-plugin',
+      inject: ['outerShadowTest'],
+      async apply(callerCtx) {
+        extendedInfo = callerCtx.outerShadowTest.readExtendedSelf()
+        const isolated = callerCtx.outerShadowTest.mountIsolatedChild((label) => {
+          isolatedLabel = label
+        })
+        await isolated.fiber
+        await isolated.injected()
+        const interceptedFiber = await callerCtx.outerShadowTest.mountInterceptedChild((loggerName) => {
+          interceptedLoggerName = loggerName
+        })
+        await Promise.all([isolated.fiber.dispose(), interceptedFiber.dispose()])
+      },
+    })
+
+    expect(extendedInfo).toEqual({ token: 'secret-token', loggerName: 'outer-shadow-service' })
+    expect(isolatedLabel).toBe('isolated-value')
+    expect(interceptedLoggerName).toBe('intercepted-child')
+    expect(errors).toEqual([])
+    await ctx.fiber.dispose()
   })
 })

@@ -6,6 +6,7 @@
  */
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import { SdkError, SdkErrorCode } from '@modelcontextprotocol/client'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import McpResources from '@deepseek-ai/dsh-mcp-resources'
@@ -16,7 +17,9 @@ import type { Config } from '@deepseek-ai/dsh-mcp-client'
 
 // vi.mock factories are hoisted above every import/const, so the mock fns and
 // class must be created inside vi.hoisted to exist when the factories run.
-const { mockConnect, mockClose, mockListTools, mockCallTool, mockSetNotificationHandler, MockClient, instances } = vi.hoisted(() => {
+const {
+  mockConnect, mockClose, mockListTools, mockCallTool, mockSetNotificationHandler, mockProtocolEra, MockClient, instances,
+} = vi.hoisted(() => {
   const mockConnect = vi.fn<() => Promise<void>>()
   const mockClose = vi.fn<() => Promise<void>>()
   const mockListTools = vi.fn<(_params?: Record<string, unknown>) => Promise<unknown>>()
@@ -24,29 +27,36 @@ const { mockConnect, mockClose, mockListTools, mockCallTool, mockSetNotification
     _params?: Record<string, unknown>, _options?: unknown,
   ) => Promise<unknown>>()
   const mockSetNotificationHandler = vi.fn()
+  const mockProtocolEra = vi.fn<() => 'modern' | 'legacy' | undefined>()
   class MockClient {
     transport: object | undefined = {}
     onclose: (() => void) | undefined
+    versionNegotiationMode: string
     connect = mockConnect
     close = mockClose
     getServerCapabilities = () => ({ tools: {} })
+    getProtocolEra = mockProtocolEra
     getInstructions(): string | undefined { return undefined }
     listResources = async () => ({ resources: [] })
     listTools = mockListTools
     callTool = mockCallTool
-    constructor(_info: unknown, options: { listChanged: { tools: { onChanged: () => void } } }) {
+    constructor(_info: unknown, options: {
+      listChanged: { tools: { onChanged: () => void } }
+      versionNegotiation: { mode: string }
+    }) {
+      this.versionNegotiationMode = options.versionNegotiation.mode
       instances.push(this)
       mockSetNotificationHandler('notifications/tools/list_changed', options.listChanged.tools.onChanged)
     }
   }
   const instances: MockClient[] = []
-  return { mockConnect, mockClose, mockListTools, mockCallTool, mockSetNotificationHandler, MockClient, instances }
+  return { mockConnect, mockClose, mockListTools, mockCallTool, mockSetNotificationHandler, mockProtocolEra, MockClient, instances }
 })
 
 vi.mock('@modelcontextprotocol/client', async importOriginal => ({
   ...await importOriginal<typeof import('@modelcontextprotocol/client')>(),
   Client: MockClient,
-  StreamableHTTPClientTransport: vi.fn(),
+  StreamableHTTPClientTransport: vi.fn(function () { return { close: () => Promise.resolve() } }),
 }))
 
 vi.mock('@modelcontextprotocol/client/stdio', () => ({
@@ -103,6 +113,18 @@ function stdioConfig(reconnect?: Config['reconnect']): Config {
   }
 }
 
+function httpConfig(reconnect?: Config['reconnect']): Config {
+  return {
+    transport: 'streamable-http',
+    serverName: 'srv',
+    url: 'https://example.test/mcp',
+    headers: {},
+    toolCallTimeoutMs: 60_000,
+    failOnStartupError: false,
+    ...reconnect === undefined ? {} : { reconnect },
+  }
+}
+
 /** The tool list the mock server advertises after a successful (re)connect. */
 function listing(...names: string[]): { tools: { name: string; inputSchema: { type: string } }[]; nextCursor: undefined } {
   return {
@@ -131,6 +153,7 @@ describe('reconnect supervisor', () => {
     })
     mockListTools.mockResolvedValue(listing('remote'))
     mockCallTool.mockResolvedValue({ content: [{ type: 'text', text: 'ok' }] })
+    mockProtocolEra.mockReturnValue(undefined)
     ctx = await mountRegistry()
   })
 
@@ -567,6 +590,93 @@ describe('reconnect supervisor', () => {
     const staleHandler = mockSetNotificationHandler.mock.calls[0]![1] as () => void
     staleHandler()
     expect(mockListTools).toHaveBeenCalledTimes(listCalls)
+  })
+
+  it('locks subsequent HTTP reconnects to legacy after a modern tools/list InvalidResult fallback', async () => {
+    const { warns, errors } = captureLogs(ctx)
+    mockProtocolEra
+      .mockReturnValueOnce('modern')
+      .mockReturnValue('legacy')
+    mockListTools
+      .mockRejectedValueOnce(new SdkError(SdkErrorCode.InvalidResult, 'Invalid result for tools/list: missing ttlMs'))
+      .mockResolvedValue(listing('remote'))
+
+    await apply(ctx, httpConfig({ initialDelayMs: 2, maxDelayMs: 8, maxAttempts: 3 }))
+    expect(ctx.tools.get('mcp__srv__remote')).toBeDefined()
+    expect(instances.map(instance => instance.versionNegotiationMode)).toEqual(['auto', 'legacy'])
+    expect(mockClose).toHaveBeenCalledTimes(1)
+    expect(warns.some(line => line.includes('2026-07-28') && line.includes('legacy'))).toBe(true)
+    expect(errors).toEqual([])
+
+    instances[1]!.onclose?.()
+    await vi.waitFor(() => { expect(instances).toHaveLength(3) })
+    await vi.waitFor(() => { expect(ctx.tools.get('mcp__srv__remote')).toBeDefined() })
+    expect(instances[2]!.versionNegotiationMode).toBe('legacy')
+    await ctx.fiber.dispose()
+  })
+
+  it('does not fall back to legacy on a modern HTTP RequestTimeout during tools/list', async () => {
+    const { warns } = captureLogs(ctx)
+    mockProtocolEra.mockReturnValue('modern')
+    mockListTools.mockRejectedValueOnce(new SdkError(SdkErrorCode.RequestTimeout, 'Request timed out'))
+
+    const handle = startConnection(ctx, httpConfig({ enabled: false }), resolveReconnectPolicy({ enabled: false }, 'reconnect'))
+    const outcome = await handle.ready
+    expect(outcome.error).toBeInstanceOf(Error)
+    expect((outcome.error as Error).message).toContain('Request timed out')
+    expect(instances.map(instance => instance.versionNegotiationMode)).toEqual(['auto'])
+    expect(warns.some(line => line.includes('falling back to legacy'))).toBe(false)
+    await handle.dispose()
+    await ctx.fiber.dispose()
+  })
+
+  it('stops fail-closed when a modern HTTP generation never confirms closure before legacy fallback', async () => {
+    vi.useFakeTimers()
+    try {
+      const { warns, errors } = captureLogs(ctx)
+      mockProtocolEra.mockReturnValue('modern')
+      mockListTools.mockRejectedValueOnce(new SdkError(SdkErrorCode.InvalidResult, 'Invalid result for tools/list'))
+      mockClose.mockResolvedValue(undefined)
+
+      const handle = startConnection(ctx, httpConfig({ initialDelayMs: 2, maxDelayMs: 8, maxAttempts: 2 }), resolveReconnectPolicy({ initialDelayMs: 2, maxDelayMs: 8, maxAttempts: 2 }, 'reconnect'))
+      await vi.advanceTimersByTimeAsync(5_000)
+      const outcome = await handle.ready
+
+      expect(outcome.error).toBeDefined()
+      expect(instances).toHaveLength(1)
+      expect(warns.some(line => line.includes('falling back to legacy'))).toBe(true)
+      expect(errors.some(line => line.includes('reconnect stopped to avoid overlapping server processes'))).toBe(true)
+      await handle.dispose()
+      await ctx.fiber.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('aborts legacy fallback when disposal overlaps closing the modern HTTP generation', async () => {
+    const closing: PromiseWithResolvers<void> = Promise.withResolvers()
+    const releaseClose: PromiseWithResolvers<void> = Promise.withResolvers()
+    mockProtocolEra.mockReturnValue('modern')
+    mockListTools.mockRejectedValueOnce(new SdkError(SdkErrorCode.InvalidResult, 'Invalid result for tools/list'))
+    mockClose.mockImplementation(async function (this: { onclose?: () => void }) {
+      closing.resolve()
+      await releaseClose.promise
+      this.onclose?.()
+    })
+
+    const handle = startConnection(ctx, httpConfig({ enabled: false }), resolveReconnectPolicy({ enabled: false }, 'reconnect'))
+    try {
+      await closing.promise
+      const disposing = handle.dispose()
+      releaseClose.resolve()
+      await disposing
+      await handle.ready
+      expect(instances).toHaveLength(1)
+    } finally {
+      releaseClose.resolve()
+      await handle.dispose()
+      await ctx.fiber.dispose()
+    }
   })
 })
 

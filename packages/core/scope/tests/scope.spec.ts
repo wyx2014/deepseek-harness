@@ -1,9 +1,13 @@
 import { describe, expect, expectTypeOf, it } from 'vitest'
-import { Context } from '@deepseek-ai/cordis'
+import { Context, Service } from '@deepseek-ai/cordis'
 import { bindScopeParent, carrierKeyOf, createScope, isScopeCarrier, scopeChainOf, scopeOf, scopeParentOf, scopeTarget } from '@deepseek-ai/dsh-scope'
 import type { Scope, Scoped } from '@deepseek-ai/dsh-scope'
 
 declare module '@deepseek-ai/cordis' {
+  interface Context {
+    scopeShadowHost: ScopeShadowHostService
+    scopeShadowTarget: { readonly value: string }
+  }
   interface Events {
     /**
      * Test-only event for scope-filtered dispatch.
@@ -11,6 +15,16 @@ declare module '@deepseek-ai/cordis' {
      * @mode emit
      */
     'scope-test/ping'(value: string): void
+  }
+}
+
+class ScopeShadowHostService extends Service {
+  constructor(ctx: Context) {
+    super(ctx, 'scopeShadowHost')
+  }
+
+  openProbeScope(key: object): Scope {
+    return createScope(this.ctx, key)
   }
 }
 
@@ -86,6 +100,41 @@ describe('createScope', () => {
     })
     await dispose()
     expect(order).toEqual(['inner', 'scope', 'outer'])
+  })
+
+  it('allows nested ctx.inject() inside a scope created from a traceable Service proxy method', async () => {
+    const ctx = new Context()
+    const errors: unknown[] = []
+    ctx.logger.error = ((error: unknown) => { errors.push(error) }) as typeof ctx.logger.error
+    ctx.provide('scopeShadowTarget', { value: 'resolved-through-scope' })
+    await ctx.plugin(ScopeShadowHostService)
+
+    const key = { name: 'probe' }
+    let resolved: string | undefined
+    let scope!: Scope
+    await ctx.plugin({
+      name: 'caller',
+      inject: ['scopeShadowHost'],
+      async apply(callerCtx) {
+        scope = callerCtx.scopeShadowHost.openProbeScope(key)
+        let injectedFiber: PromiseLike<unknown> | undefined
+        await scope.ctx.plugin({
+          name: 'probe-plugin',
+          apply(innerCtx) {
+            injectedFiber = innerCtx.inject(['scopeShadowTarget'], (injected) => {
+              resolved = injected.scopeShadowTarget.value
+            })
+          },
+        })
+        await injectedFiber
+      },
+    })
+
+    expect(scopeOf(scope.ctx)).toBe(key)
+    expect(resolved).toBe('resolved-through-scope')
+    expect(errors).toEqual([])
+    await scope.dispose()
+    await ctx.fiber.dispose()
   })
 })
 

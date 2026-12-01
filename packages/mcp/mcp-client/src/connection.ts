@@ -15,7 +15,7 @@
  * @module
  */
 
-import { Client, type Transport } from '@modelcontextprotocol/client'
+import { Client, SdkError, SdkErrorCode, type Transport } from '@modelcontextprotocol/client'
 import type { Context } from '@deepseek-ai/cordis'
 import { assertNever, type JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { ServerContext } from './server-context.ts'
@@ -177,6 +177,8 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
   let connectedAt: number | undefined
   /** The real error from the first connection attempt, for startup-await diagnostics. */
   let firstAttemptError: unknown
+  /** Locks Streamable HTTP negotiation to legacy after a modern generation fails initial tool-list validation. */
+  let forceLegacyNegotiation = false
   let generationNumber = 0
   let state: McpConnectionStatus['state'] = 'connecting'
   function publish(next: McpConnectionStatus['state']): void {
@@ -293,11 +295,14 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
   async function connectGeneration(startup: boolean): Promise<void> {
     generationNumber++
     publish(startup ? 'connecting' : 'reconnecting')
+    const negotiationMode = config.transport === 'streamable-http'
+      ? (forceLegacyNegotiation ? 'legacy' : (config.versionNegotiation ?? 'auto'))
+      : 'auto'
     const generation = new Client(
       { name: 'dsh-mcp-client', version: '0.0.1' },
       {
         capabilities: {},
-        versionNegotiation: { mode: (config.transport === 'streamable-http' ? config.versionNegotiation : undefined) ?? 'auto' },
+        versionNegotiation: { mode: negotiationMode },
         listChanged: {
           tools: {
             autoRefresh: false,
@@ -340,6 +345,7 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
         if (!disposed) ctx.logger.error(`${label}: tool re-sync failed: ${sanitizeMcpError(error, config)}`)
       }
     }
+    let syncingInitialTools = false
     let instructions: string
     try {
       transport = createTransport(config)
@@ -358,14 +364,31 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
       if (Buffer.byteLength(instructions) > maxInstructionBytes) {
         throw new Error(`${label}: server instructions exceed maxInstructionBytes (${maxInstructionBytes})`)
       }
+      syncingInitialTools = true
       await enqueueSync(generation, startup ? startupOpts : opts)
     } catch (error) {
-      if (firstAttemptError === undefined) firstAttemptError = error
+      const fallbackToLegacy = syncingInitialTools
+        && config.transport === 'streamable-http'
+        && negotiationMode === 'auto'
+        && generation.getProtocolEra() === 'modern'
+        && SdkError.isInstance(error)
+        && error.code === SdkErrorCode.InvalidResult
       // Disposal clears current ownership before it closes the generation, so
       // only a live supervisor reports an attempt failure.
-      if (isCurrent(generation)) ctx.logger.warn(`${label}: connection attempt failed: ${sanitizeMcpError(error, config)}`)
+      if (isCurrent(generation)) {
+        ctx.logger.warn(
+          fallbackToLegacy
+            ? `${label}: modern 2026-07-28 tools/list validation failed (${sanitizeMcpError(error, config)}); falling back to legacy negotiation`
+            : `${label}: connection attempt failed: ${sanitizeMcpError(error, config)}`,
+        )
+      }
       const quiesced = await closeGeneration()
       attemptSettled = true
+      if (fallbackToLegacy && quiesced && isCurrent(generation)) {
+        forceLegacyNegotiation = true
+        return connectGeneration(startup)
+      }
+      if (firstAttemptError === undefined) firstAttemptError = error
       settleFailedGeneration(generation, quiesced)
       return
     }
