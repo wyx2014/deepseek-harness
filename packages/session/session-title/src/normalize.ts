@@ -10,6 +10,8 @@ const ESC_SEQUENCE = /\u001B[@-_]/gu
 const CONTROL_CHARACTER = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/gu
 /** Directional and invisible controls that can make a displayed title deceptive. */
 const DIRECTIONAL_CONTROL = /[\u200B\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]/gu
+/** Composer MCP references carry a connector id and a JSON-encoded display name. */
+const MCP_REFERENCE = /#MCP\[[A-Za-z0-9_-]{1,64} ("(?:[^"\\\u0000-\u001F]|\\(?:["\\/bfnrt]|u[\da-fA-F]{4}))*")\]/gu
 
 /** Reject an invalid public text limit. */
 function assertPositiveInteger(name: string, value: number): void {
@@ -61,7 +63,7 @@ export function normalizeSessionTitle(input: string, maxBytes: number): string {
 }
 
 /**
- * Derive the deterministic first-prompt fallback.
+ * Derive the first-prompt fallback from prose, using connector display names for a reference-only prompt.
  * @param input - text from the first eligible human message.
  * @param maxWords - positive whitespace-delimited word cap.
  * @param maxBytes - positive UTF-8 byte cap.
@@ -69,6 +71,12 @@ export function normalizeSessionTitle(input: string, maxBytes: number): string {
  */
 export function fallbackSessionTitle(input: string, maxWords: number, maxBytes: number): string {
   assertPositiveInteger('maxWords', maxWords)
-  const words = cleanTitleText(input).split(' ').filter(Boolean).slice(0, maxWords)
+  const labels: string[] = []
+  const prose = cleanTitleText(input).replace(MCP_REFERENCE, (_reference, label: string) => {
+    labels.push(label)
+    return ' '
+  }).trim()
+  const text = prose || cleanTitleText(labels.map(label => JSON.parse(label) as string).join(' '))
+  const words = text.split(/\s+/u).filter(Boolean).slice(0, maxWords)
   return truncateTitleUtf8(words.join(' '), maxBytes).trimEnd()
 }

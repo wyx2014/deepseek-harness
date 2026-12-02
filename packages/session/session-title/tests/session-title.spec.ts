@@ -41,6 +41,18 @@ describe('session title normalization', () => {
     expect(() => truncateTitleUtf8('title', 0)).toThrow(/maxBytes must be a positive integer/)
     expect(() => fallbackSessionTitle('title', 1.5, 10)).toThrow(/maxWords must be a positive integer/)
   })
+
+  it('uses readable prompt text before applying fallback limits', () => {
+    const connector = '#MCP[juyuan_api "聚源数据 API"]'
+    const escaped = String.raw`#MCP[other "数据 \"B\"]"]`
+    expect(fallbackSessionTitle(connector + ' 帮我看下A股早上市场情况', 5, 40))
+      .toBe('帮我看下A股早上市场情况')
+    expect(fallbackSessionTitle('compare ' + connector + escaped + ' this report here', 3, 40))
+      .toBe('compare this report')
+    expect(fallbackSessionTitle(connector + ' ' + escaped, 8, 80))
+      .toBe('聚源数据 API 数据 "B"]')
+    expect(fallbackSessionTitle('Explain #MCP[syntax]', 5, 40)).toBe('Explain #MCP[syntax]')
+  })
 })
 
 describe('SessionTitleService', () => {
@@ -107,6 +119,29 @@ describe('SessionTitleService', () => {
     await settleTitles()
 
     expect(ctx.sessionTitle.get(session)?.title).toBe('Explain this referenced session')
+  })
+
+  it('logs a title from the question when the first message starts with an MCP reference', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SessionTitleService, CONFIG)
+    const session = ctx.sessions.create(SessionId('mcp-title'))
+    const content = [{ type: 'text' as const, text: '#MCP[juyuan_api "聚源数据 API"] 帮我看下A股早上市场情况' }]
+    const message = session.append('user/message', createUserMessage({
+      content,
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+
+    await settleTitles()
+
+    expect(ctx.sessionTitle.get(session)).toMatchObject({
+      title: '帮我看下A股早上市场情况',
+      source: { kind: 'fallback' },
+      messageSeqs: [message.seq],
+    })
+    expect(ctx.sessionProjections.stateOf(session, 'title')).toBe('帮我看下A股早上市场情况')
+    expect(session.snapshotEvents().find(event => event.type === 'user/message')?.data.content).toEqual(content)
   })
 
   it('waits through synthetic, empty, and non-text messages, then keeps the first fallback', async () => {
