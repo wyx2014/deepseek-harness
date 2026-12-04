@@ -20,6 +20,31 @@ export interface ConnectionGeneration {
 const MANUAL_RECONNECT = new Error('connection: manual reconnect requested')
 const NETWORK_STATE_CHANGED = new Error('connection: browser network state changed')
 
+function reportConnectionDiagnostic(
+  level: 'warn' | 'error',
+  event: string,
+  msg: string,
+  data?: Record<string, unknown>,
+  error?: unknown,
+): void {
+  const logger = (globalThis as {
+    readonly dshDesktop?: { readonly diagnostics?: { readonly logRendererEvent?: (entry: Record<string, unknown>) => void } }
+  }).dshDesktop?.diagnostics?.logRendererEvent
+  if (typeof logger !== 'function') return
+  const entry: Record<string, unknown> = { level, module: 'network', event, msg }
+  if (data !== undefined) entry.data = data
+  if (error !== undefined) {
+    entry.error = error instanceof Error
+      ? { name: error.name, message: error.message, ...error.stack === undefined ? {} : { stack: error.stack } }
+      : { message: typeof error === 'string' ? error : JSON.stringify(error) }
+  }
+  try {
+    logger(entry)
+  } catch (_ipcSendFailed) {
+    // Diagnostic forwarding must never disrupt reconnect loops.
+  }
+}
+
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     const t = setTimeout(done, ms)
@@ -194,6 +219,7 @@ export class ConnectionController {
           if (retryDelay.signal.aborted) continue
         }
         console.warn(`[connection] connection lost, retry #${String(attempt)}`)
+        reportConnectionDiagnostic('warn', 'connection.reconnect', `Connection lost, retry #${String(attempt)}`, { attempt, immediate })
         this.callSink(() => { this.sinks.onReconnectRequested?.() })
         if (!this.isRunning()) return
       }
@@ -280,6 +306,7 @@ export class ConnectionController {
       fn()
     } catch (error) {
       console.error('[connection] connection sink threw:', error)
+      reportConnectionDiagnostic('error', 'connection.sink-error', 'Connection sink threw', undefined, error)
     }
   }
 }
@@ -294,10 +321,16 @@ function waitForReady<T>(
     let settled = false
     const warning = setTimeout(() => {
       console.warn(`[connection] generation is still not ready after ${String(config.generationReadyWarnMs)}ms`)
+      reportConnectionDiagnostic('warn', 'connection.ready-slow', `Connection generation not ready after ${String(config.generationReadyWarnMs)}ms`, {
+        generationReadyWarnMs: config.generationReadyWarnMs,
+      })
     }, config.generationReadyWarnMs)
     const timeout = setTimeout(() => {
       const error = new Error(`connection generation was not ready within ${String(config.generationReadyTimeoutMs)}ms`)
       console.warn(`[connection] ${error.message}; cancelling generation`)
+      reportConnectionDiagnostic('warn', 'connection.ready-timeout', error.message, {
+        generationReadyTimeoutMs: config.generationReadyTimeoutMs,
+      }, error)
       finish({ error })
     }, config.generationReadyTimeoutMs)
     const aborted = (): void => {

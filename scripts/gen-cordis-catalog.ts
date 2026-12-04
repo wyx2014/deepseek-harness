@@ -97,6 +97,7 @@ export const SERVICE_PAGE: Record<string, string> = {
   inspector: 'extensions.md',
   webServer: 'web-server.md',
   webApp: 'web-server.md',
+  diagnostics: 'web-server.md',
   llm: 'llm-streaming.md',
   lsp: 'lsp.md',
   messageFeedback: 'feedback.md',
@@ -990,6 +991,11 @@ export const TYPE_LINK_EXEMPTIONS: Readonly<Record<string, string>> = {
   TerminalFrame: 'Browser terminal stream frames are owned by packages/api/terminal-controller/README.md',
   TerminalRetentionFrame: 'Browser terminal window holds are owned by packages/api/terminal-controller/README.md',
   WebTerminalId: 'Browser terminal identity is owned by packages/api/terminal-controller/README.md',
+  DiagnosticLogInput: 'Diagnostic log entry input fields are owned by packages/host/diagnostics/README.md',
+  DiagnosticLogSource: 'External diagnostic log source fields are owned by packages/host/diagnostics/README.md',
+  DiagnosticsEnvironmentContributor: 'Diagnostics environment snapshot contributor is owned by packages/host/diagnostics/README.md',
+  DiagnosticsBundleOptions: 'Diagnostic bundle collection options are owned by packages/host/diagnostics/README.md',
+  DiagnosticsBundleResult: 'Diagnostic bundle collection result fields are owned by packages/host/diagnostics/README.md',
 }
 
 /** Repository data policy consumed by the Cordis catalog projector. */

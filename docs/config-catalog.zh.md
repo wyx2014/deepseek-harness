@@ -1544,6 +1544,51 @@ export interface Config {
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-hooks-codex -->
 
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-host-diagnostics -->
+<a id="deepseek-aidsh-host-diagnostics"></a>
+
+## `@deepseek-ai/dsh-host-diagnostics`
+
+- `source`: [`packages/host/diagnostics/src/index.ts:122`](../packages/host/diagnostics/src/index.ts)
+
+```ts config-catalog
+/** Configuration accepted by {@link DiagnosticsService}. */
+export interface DiagnosticsConfig {
+  /** Directory holding rolling Host and MCP JSONL logs. Defaults to `$DSH_HOME/logs/host`. */
+  readonly logsDir?: string
+  /** Temporary directory holding exported `diag-<uuid>.zip` archives. Defaults to `$DSH_HOME/tmp/diagnostics`. */
+  readonly tmpDir?: string
+  /** Optional Electron Desktop logs directory (`DSH_DESKTOP_LOGS_DIR`). */
+  readonly desktopLogsDir?: string
+  /** Per-file byte ceiling before daily rotation (default 10 MiB). */
+  readonly maxFileBytes?: number
+  /** Aggregate byte ceiling across managed Host/MCP JSONL logs (default 200 MiB). */
+  readonly maxTotalBytes?: number
+  /** Local log retention period in days (default 7). */
+  readonly retentionDays?: number
+  /** Per-string UTF-16 code-point cap before truncation (default 16384). */
+  readonly maxEntryChars?: number
+  /** Cordis logger verbosity ceiling (`warn` covers ERROR/INFO/WARN; `debug` adds DEBUG). */
+  readonly loggerLevel?: CordisExporterLevel
+  /** Whether to capture Host `process.stderr` lines into structured `warn` logs (default true). */
+  readonly captureStderr?: boolean
+  /** Default compressed byte cap for `profile: 'full'` bundles (default 50 MiB). */
+  readonly maxCompressedBytes?: number
+  /** Default compressed byte cap for `profile: 'compact'` bundles (default 8 MiB). */
+  readonly compactMaxCompressedBytes?: number
+  /** Maximum number of crash logs collected per bundle (default 5). */
+  readonly maxCrashFiles?: number
+  /** Maximum number of recent plugin-manager `pnpm.log` files collected per bundle (default 5). */
+  readonly maxPnpmLogFiles?: number
+  /** Age ceiling before stale temporary bundle archives are removed (ms, default 1 hour). */
+  readonly tmpTtlMs?: number
+}
+
+/** Numeric Cordis level ceiling for FileExporter (`warn` = 2 covers ERROR/INFO/WARN; `debug` = 3 adds DEBUG). */
+export type CordisExporterLevel = 'warn' | 'debug'
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-host-diagnostics -->
+
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-host-directory-picker-browse -->
 <a id="deepseek-aidsh-host-directory-picker-browse"></a>
 

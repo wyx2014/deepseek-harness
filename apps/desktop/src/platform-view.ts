@@ -1,7 +1,7 @@
 /** Isolated Platform documents owned by the desktop account lifetime. */
 import type { EventEmitter } from 'node:events'
 import { createHash, randomUUID } from 'node:crypto'
-import { WebContentsView, session, shell, type Session, type View, type WebFrameMain } from 'electron'
+import { WebContentsView, session, shell, type Session, type View, type WebContents, type WebFrameMain } from 'electron'
 import { mergePlatformCookies, platformClientHeaders, type PlatformSession } from '@deepseek-ai/dsh-deepseek-account'
 import { desktopClientMetadata } from './client-metadata.ts'
 
@@ -53,7 +53,8 @@ export class DesktopPlatformView {
    * @param platform - operating system this shell runs on, reported to Platform.
    */
   constructor(private readonly preload: string, private readonly getLocale: () => PlatformLocale,
-    private readonly platform: 'darwin' | 'win32') {}
+    private readonly platform: 'darwin' | 'win32',
+    private readonly onWebContents?: (contents: WebContents, label: string) => void) {}
 
   /** @param next - private Host credentials; identity enrichment preserves an already open temporary document. */
   setSession(next: PlatformSession | null): void {
@@ -141,6 +142,7 @@ export class DesktopPlatformView {
       nodeIntegration: false, webSecurity: true,
     } })
     this.view = view
+    this.onWebContents?.(view.webContents, 'platform-view')
     // External payment and documentation pages open without the embedded session or token.
     view.webContents.setWindowOpenHandler(({ url }) => {
       const destination = new URL(url)

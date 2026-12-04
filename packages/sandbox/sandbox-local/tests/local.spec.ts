@@ -489,4 +489,37 @@ describe('the windows-acl probe (runner invocation contract)', () => {
     const confined = await sandbox.confine(['true'], RO)
     expect(confined.argv.slice(0, 2)).toEqual([process.execPath, builtEntry])
   })
+
+  it('logs sandbox.probe.failed with stderr/signal/error details and sandbox.unavailable when runners fail', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-probe-diag-'))
+    tempDirs.push(dir)
+    const stderrExec = join(dir, 'seatbelt-stderr')
+    writeFileSync(stderrExec, `#!/bin/sh\nprintf '%s' '${'x'.repeat(600)}' >&2\nexit 2\n`, { mode: 0o755 })
+    const shortStderrExec = join(dir, 'seatbelt-short')
+    writeFileSync(shortStderrExec, '#!/bin/sh\necho "denied by profile" >&2\nexit 1\n', { mode: 0o755 })
+    const signalExec = join(dir, 'seatbelt-signal')
+    writeFileSync(signalExec, '#!/bin/sh\nkill -TERM $$\n', { mode: 0o755 })
+
+    const logs: Array<Record<string, unknown>> = []
+    const runProbeCase = async (internals: LocalSandboxProvider['internals']) => {
+      const { ctx, sandbox } = await setup({}, internals)
+      ctx.provide('diagnostics')
+      ctx.set('diagnostics', { log: (entry: Record<string, unknown>) => logs.push(entry) })
+      await expect(sandbox.confine(['true'], RO)).rejects.toThrow(SandboxUnavailableError)
+      await ctx.fiber.dispose()
+    }
+
+    await runProbeCase({ chain: [] })
+    await runProbeCase({ chain: ['seatbelt', 'bwrap'], seatbeltExec: stderrExec, probeBwrap: () => false })
+    await runProbeCase({ chain: ['seatbelt', 'landlock'], seatbeltExec: shortStderrExec, probeLandlock: () => 'unusable' })
+    await runProbeCase({ chain: ['seatbelt', 'windows-acl'], seatbeltExec: signalExec, probeWindowsAcl: () => false })
+    await runProbeCase({ chain: ['seatbelt', 'bwrap'], seatbeltExec: join(dir, 'missing-bin'), probeBwrap: () => false })
+    await runProbeCase({ chain: ['seatbelt', 'bwrap'], probeSeatbelt: () => false, probeBwrap: () => false })
+
+    expect(logs.some(e => e.event === 'sandbox.unavailable')).toBe(true)
+    expect(logs.some(e => e.event === 'sandbox.probe.failed' && String((e.data as { stderrSnippet?: string })?.stderrSnippet).includes('...[truncated]'))).toBe(true)
+    expect(logs.some(e => e.event === 'sandbox.probe.failed' && (e.data as { stderrSnippet?: string })?.stderrSnippet === 'denied by profile')).toBe(true)
+    expect(logs.some(e => e.event === 'sandbox.probe.failed' && (e.data as { signal?: string })?.signal === 'SIGTERM')).toBe(true)
+    expect(logs.some(e => e.event === 'sandbox.probe.failed' && e.error !== undefined)).toBe(true)
+  })
 })

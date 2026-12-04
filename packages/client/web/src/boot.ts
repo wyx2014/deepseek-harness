@@ -19,6 +19,75 @@ import './base.css'
 /** Module transport hook replaced by jsdom tests. */
 export type BootSeams = Pick<ClientModuleCreateOptions, 'loadBundle'>
 
+/** Optional Electron preload bridge for forwarding renderer exceptions to persistent local logs. */
+interface DesktopDiagnosticsGlobal {
+  readonly dshDesktop?: {
+    readonly diagnostics?: {
+      readonly logRendererEvent?: (entry: {
+        readonly level: 'debug' | 'info' | 'warn' | 'error'
+        readonly module?: string
+        readonly event?: string
+        readonly msg: string
+        readonly data?: Record<string, unknown>
+        readonly error?: { readonly name?: string; readonly message?: string; readonly stack?: string }
+      }) => void
+    }
+  }
+}
+
+function emitRendererFault(
+  event: string,
+  msg: string,
+  error?: unknown,
+  data?: Record<string, unknown>,
+): void {
+  const dispatch = (globalThis as DesktopDiagnosticsGlobal).dshDesktop?.diagnostics?.logRendererEvent
+  if (typeof dispatch !== 'function') return
+  const errObj = error instanceof Error
+    ? { name: error.name, message: error.message, ...error.stack === undefined ? {} : { stack: error.stack } }
+    : error === undefined ? undefined : { message: typeof error === 'string' ? error : JSON.stringify(error) }
+  try {
+    dispatch({
+      level: 'error',
+      module: 'ui',
+      event,
+      msg,
+      ...data === undefined ? {} : { data },
+      ...errObj === undefined ? {} : { error: errObj },
+    })
+  } catch (_ipcSendFailed) {
+    // Diagnostic forwarding must never interfere with browser boot or runtime handling.
+  }
+}
+
+function installGlobalRendererErrorCapture(win: Window | null | undefined): () => void {
+  if (win === null || win === undefined) return () => {}
+  const onError = (event: ErrorEvent): void => {
+    const detail = event.error instanceof Error ? event.error : undefined
+    emitRendererFault(
+      'renderer.onerror',
+      event.message || detail?.message || 'Uncaught renderer error',
+      detail ?? event.error,
+      {
+        ...event.filename ? { filename: event.filename } : {},
+        ...event.lineno ? { lineno: event.lineno } : {},
+        ...event.colno ? { colno: event.colno } : {},
+      },
+    )
+  }
+  const onRejection = (event: PromiseRejectionEvent): void => {
+    const reason: unknown = event.reason
+    const message = reason instanceof Error ? reason.message : String(reason)
+    emitRendererFault('renderer.unhandledrejection', `Unhandled promise rejection: ${message}`, reason)
+  }
+  win.addEventListener('error', onError)
+  win.addEventListener('unhandledrejection', onRejection)
+  return () => {
+    win.removeEventListener('error', onError)
+    win.removeEventListener('unhandledrejection', onRejection)
+  }
+}
+
 /** Browser boot entry consumed by `apps/web`. */
 export class AppWebEntry {
   private readonly container: HTMLElement
@@ -26,6 +95,7 @@ export class AppWebEntry {
   private readonly page: BootPage
   private ctx: Context | undefined
   private stopDragRecall: (() => void) | undefined
+  private stopErrorCapture: (() => void) | undefined
   private modules!: ClientModuleSystem
   private manifest!: BootManifest
 
@@ -48,6 +118,8 @@ export class AppWebEntry {
    * @returns Resolves after application mount or failure reporting.
    */
   async run(onFailure?: (reason: unknown) => void): Promise<void> {
+    this.stopErrorCapture?.()
+    this.stopErrorCapture = installGlobalRendererErrorCapture(this.container.ownerDocument.defaultView)
     try {
       // Boot-readiness gate: whichever bootstrap applies the injection table
       // settles this deferred once every row has taken effect — the served
@@ -105,6 +177,8 @@ export class AppWebEntry {
 
   /** Dispose the client plugin tree and whichever page owns the mount point. */
   async dispose(): Promise<void> {
+    this.stopErrorCapture?.()
+    this.stopErrorCapture = undefined
     this.stopDragRecall?.()
     this.stopDragRecall = undefined
     const ctx = this.ctx

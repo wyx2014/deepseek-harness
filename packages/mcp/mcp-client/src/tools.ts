@@ -32,6 +32,26 @@ export interface ToolBridgeOptions {
   toolCallTimeoutMs: number
   /** Host transport errors may include a credential-bearing URL. */
   redactError?: (error: unknown) => string
+  /** Optional structured error scrubber preserving stack and cause for MCP diagnostic logs. */
+  redactDiagnosticError?: (error: unknown) => Error
+}
+
+interface McpDiagnosticLogSink {
+  log(entry: {
+    readonly level: 'debug' | 'info' | 'warn' | 'error'
+    readonly process?: 'main' | 'host' | 'renderer' | 'mcp'
+    readonly module: string
+    readonly event?: string
+    readonly msg: string
+    readonly sessionId?: string
+    readonly durationMs?: number
+    readonly data?: Record<string, unknown>
+    readonly error?: unknown
+  }): void
+}
+
+function diagnosticsOf(ctx: Context): McpDiagnosticLogSink | undefined {
+  return ctx.get('diagnostics') as McpDiagnosticLogSink | undefined
 }
 
 /** State for one sync generation: the current set of disposers keyed by public name. */
@@ -120,9 +140,36 @@ export async function syncTools(
 ): Promise<ToolDisposers> {
   // Phase 1: fetch and build the next generation without touching the registry.
   const definitions = new Map<string, ToolDefinition>()
-  const response = client.getServerCapabilities()?.tools === undefined
-    ? { tools: [] }
-    : await client.listTools(undefined, { cacheMode: 'refresh' })
+  const listStartedAt = Date.now()
+  let response: { tools: Awaited<ReturnType<Client['listTools']>>['tools'] }
+  if (client.getServerCapabilities()?.tools === undefined) {
+    response = { tools: [] }
+  } else {
+    try {
+      response = await client.listTools(undefined, { cacheMode: 'refresh' })
+      diagnosticsOf(ctx)?.log({
+        level: 'info',
+        process: 'mcp',
+        module: 'mcp',
+        event: 'mcp.tools.list.completed',
+        msg: `MCP server "${opts.serverName}" listed ${String(response.tools.length)} tool(s)`,
+        durationMs: Math.max(0, Date.now() - listStartedAt),
+        data: { serverName: opts.serverName, toolCount: response.tools.length },
+      })
+    } catch (error: unknown) {
+      diagnosticsOf(ctx)?.log({
+        level: 'error',
+        process: 'mcp',
+        module: 'mcp',
+        event: 'mcp.tools.list.failed',
+        msg: `MCP server "${opts.serverName}" tools/list failed`,
+        durationMs: Math.max(0, Date.now() - listStartedAt),
+        data: { serverName: opts.serverName },
+        error: opts.redactDiagnosticError ? opts.redactDiagnosticError(error) : error,
+      })
+      throw error
+    }
+  }
   for (const tool of response.tools) {
     const publicName = publicToolName(opts.serverName, tool.name)
     if (definitions.has(publicName)) {
@@ -137,10 +184,45 @@ export async function syncTools(
       inputSchema: tool.inputSchema,
       outputSchema: tool.outputSchema,
       taskRequired: tool.execution?.taskSupport === 'required',
-      call: (args, execution) => client.callTool(
-        { name: tool.name, arguments: args },
-        { signal: execution.signal, timeout: opts.toolCallTimeoutMs, toolDefinition: tool },
-      ).catch((error: unknown) => { throw opts.redactError ? new Error(opts.redactError(error)) : error }),
+      call: async (args, execution) => {
+        const callStartedAt = Date.now()
+        const sessionId = execution.agent === undefined ? undefined : String(execution.agent.id)
+        try {
+          const result = await client.callTool(
+            { name: tool.name, arguments: args },
+            { signal: execution.signal, timeout: opts.toolCallTimeoutMs, toolDefinition: tool },
+          )
+          diagnosticsOf(ctx)?.log({
+            level: 'info',
+            process: 'mcp',
+            module: 'mcp',
+            event: 'mcp.tools.call.completed',
+            msg: `MCP tool "${opts.serverName}/${tool.name}" completed`,
+            ...sessionId === undefined ? {} : { sessionId },
+            durationMs: Math.max(0, Date.now() - callStartedAt),
+            data: { serverName: opts.serverName, toolName: tool.name, publicName },
+          })
+          return result
+        } catch (error: unknown) {
+          diagnosticsOf(ctx)?.log({
+            level: 'error',
+            process: 'mcp',
+            module: 'mcp',
+            event: 'mcp.tools.call.failed',
+            msg: `MCP tool "${opts.serverName}/${tool.name}" failed`,
+            ...sessionId === undefined ? {} : { sessionId },
+            durationMs: Math.max(0, Date.now() - callStartedAt),
+            data: {
+              serverName: opts.serverName,
+              toolName: tool.name,
+              publicName,
+              aborted: execution.signal.aborted,
+            },
+            error: opts.redactDiagnosticError ? opts.redactDiagnosticError(error) : error,
+          })
+          throw opts.redactError ? new Error(opts.redactError(error)) : error
+        }
+      },
     }))
   }
 

@@ -3,7 +3,7 @@ import type { SignInAttemptId } from '@deepseek-ai/dsh-deepseek-account/types'
 
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { app, BrowserWindow, ipcMain, type BrowserWindowConstructorOptions, type IpcMainInvokeEvent, type NativeImage } from 'electron'
+import { app, BrowserWindow, ipcMain, type BrowserWindowConstructorOptions, type IpcMainInvokeEvent, type NativeImage, type WebContents } from 'electron'
 import type { DesktopLocale } from './locale.ts'
 import { WELCOME_IPC, type WelcomeOperations } from './welcome-api.ts'
 
@@ -60,10 +60,14 @@ let disposeActiveHandlers: (() => void) | undefined
  * @returns the visible window; a failed load destroys it before rejecting.
  */
 export async function openWelcomeWindow(
-  locale: DesktopLocale, operations: WelcomeOperations, icon?: NativeImage,
+  locale: DesktopLocale,
+  operations: WelcomeOperations,
+  icon?: NativeImage,
+  onWebContents?: (contents: WebContents, label: string) => void,
 ): Promise<BrowserWindow> {
   const options = welcomeWindowOptions(process.platform, locale, icon)
   const window = new BrowserWindow(options)
+  onWebContents?.(window.webContents, 'welcome-window')
   disposeActiveHandlers?.()
   let active = true
   const disposeHandlers = (): void => {

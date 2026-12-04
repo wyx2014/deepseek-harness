@@ -160,6 +160,7 @@ export class DesktopHostProcess {
   })
   private exitPromise: Promise<void> | undefined
   private stderr = ''
+  private stderrLineBuffer = ''
   private failureReported = false
   private stopping = false
   private shutdownCompleted = false
@@ -197,6 +198,7 @@ export class DesktopHostProcess {
       receive(message: unknown, reply: (message: object) => void): Promise<void>
       disconnect(): Promise<void>
     },
+    private readonly onStderrLine?: (line: string) => void,
   ) {}
 
   /**
@@ -221,7 +223,23 @@ export class DesktopHostProcess {
     })
     this.child = child
     child.stderr?.setEncoding('utf8')
-    child.stderr?.on('data', (chunk: string) => { this.stderr = (this.stderr + chunk).slice(-MAX_HOST_DIAGNOSTIC_CHARS) })
+    child.stderr?.on('data', (chunk: string) => {
+      this.stderr = (this.stderr + chunk).slice(-MAX_HOST_DIAGNOSTIC_CHARS)
+      if (this.onStderrLine !== undefined) {
+        this.stderrLineBuffer += chunk
+        let newlineIndex = this.stderrLineBuffer.indexOf('\n')
+        while (newlineIndex >= 0) {
+          const line = this.stderrLineBuffer.slice(0, newlineIndex).replace(/\r$/u, '')
+          this.stderrLineBuffer = this.stderrLineBuffer.slice(newlineIndex + 1)
+          if (line.trim().length > 0) this.onStderrLine(line)
+          newlineIndex = this.stderrLineBuffer.indexOf('\n')
+        }
+        if (this.stderrLineBuffer.length > MAX_HOST_DIAGNOSTIC_CHARS) {
+          this.onStderrLine(this.stderrLineBuffer)
+          this.stderrLineBuffer = ''
+        }
+      }
+    })
     child.stdout?.pipe(process.stdout)
     child.on('message', (message: unknown) => {
       const reply = (response: object): void => {
@@ -253,6 +271,10 @@ export class DesktopHostProcess {
     child.once('error', (error) => { this.fail(error) })
     this.exitPromise = new Promise<void>((resolve) => {
       child.once('close', (code) => {
+        if (this.onStderrLine !== undefined && this.stderrLineBuffer.trim().length > 0) {
+          this.onStderrLine(this.stderrLineBuffer.replace(/\r$/u, ''))
+          this.stderrLineBuffer = ''
+        }
         const suffix = this.stderr.trim() === '' ? '' : `: ${this.stderr.trim()}`
         if (code !== 0 && code !== null) this.fail(new Error(`dsh desktop host exited with ${String(code)}${suffix}`))
         else this.fail(new Error(`dsh desktop host stopped${suffix}`))

@@ -2892,4 +2892,51 @@ describe('defineTool presentation (presentCall / presentResult)', () => {
     expect(tool.presentCall?.({})).toBeUndefined()
     expect(tool.presentResult?.({ wrong: 1 }, { content: [], isError: false })).toBeUndefined()
   })
+
+  it('logs structured tool.execution.failed diagnostics preserving error stack and sessionId', async () => {
+    const ctx = await setup()
+    const logs: Array<Record<string, unknown>> = []
+    ctx.provide('diagnostics')
+    ctx.set('diagnostics', { log: (entry: Record<string, unknown>) => logs.push(entry) })
+    ctx.tools.register({
+      ...echoTool,
+      name: 'boom',
+      async execute() {
+        throw new Error('plain boom')
+      },
+    })
+    const plain = await ctx.tools.execute({
+      signal: testToolSignal,
+      callId: ToolCallId('c-boom'),
+      name: 'boom',
+      arguments: {},
+    })
+    expect(plain.isError).toBe(true)
+
+    const fakeAgent = { id: SessionId('sess-tool-1') } as Agent
+    const missing = await ctx.tools.execute({
+      signal: testToolSignal,
+      callId: ToolCallId('c-missing'),
+      name: 'does-not-exist',
+      arguments: {},
+      agent: fakeAgent,
+    })
+    expect(missing.isError).toBe(true)
+
+    expect(logs).toHaveLength(2)
+    expect(logs[0]).toMatchObject({
+      level: 'error',
+      module: 'tool',
+      event: 'tool.execution.failed',
+    })
+    expect(logs[0]?.data).toMatchObject({ toolName: 'boom', callId: 'c-boom' })
+    expect(logs[1]).toMatchObject({
+      level: 'error',
+      module: 'tool',
+      event: 'tool.execution.failed',
+      sessionId: 'sess-tool-1',
+    })
+    expect(logs[1]?.data).toMatchObject({ toolName: 'does-not-exist', errorCode: 'UNKNOWN_TOOL' })
+    await ctx.fiber.dispose()
+  })
 })

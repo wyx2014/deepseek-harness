@@ -1021,6 +1021,42 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     ],
   },
   {
+    key: 'diagnostics',
+    summary: 'Host Cordis service (`ctx.diagnostics`) owning local rolling JSONL persistence, environment contributors, custom log sources, and user-initiated ZIP bundle export.',
+    description: 'Host Cordis service (`ctx.diagnostics`) owning local rolling JSONL persistence, environment contributors, custom log sources, and user-initiated ZIP bundle export.',
+    methods: [
+      {
+        signature: 'log(entry: DiagnosticLogInput): void',
+        description: 'Append one structured diagnostic log entry to the active rolling JSONL log. MCP entries (`process === \'mcp\'`) write to `mcp-YYYY-MM-DD.jsonl`; Host entries write to `host-YYYY-MM-DD.jsonl`.',
+        parameters: [{ name: 'entry', description: 'Structured log input (redacted before persistence).' }],
+      },
+      {
+        signature: 'maskSecrets(text: string): string',
+        description: 'Apply redactionVersion 2 rules to arbitrary text.',
+        parameters: [{ name: 'text', description: 'Raw input string.' }],
+        returns: 'Redacted string preserving diagnostic codes and IDs.',
+      },
+      {
+        signature: 'registerEnvironmentContributor(id: string, contributor: DiagnosticsEnvironmentContributor): () => void',
+        description: 'Register an environment contributor merged into `environment.json` during bundle collection.',
+        parameters: [{ name: 'id', description: 'Unique contributor identifier.' }, { name: 'contributor', description: 'Sync or async callback returning redacted environment metadata.' }],
+        returns: 'Disposer unregistering the contributor.',
+      },
+      {
+        signature: 'registerLogSource(id: string, source: DiagnosticLogSource): () => void',
+        description: 'Register an additional log file or directory collected into diagnostic bundles.',
+        parameters: [{ name: 'id', description: 'Unique source identifier.' }, { name: 'source', description: 'Directory or single file definition and archive target.' }],
+        returns: 'Disposer unregistering the log source.',
+      },
+      {
+        signature: 'async collectBundle(options: DiagnosticsBundleOptions = {}): Promise<DiagnosticsBundleResult>',
+        description: 'Collect a schema v2 diagnostic ZIP archive into `$DSH_HOME/tmp/diagnostics/diag-<uuid>.zip`. Callers own invoking `result.dispose()` after reading or streaming the archive.',
+        parameters: [{ name: 'options', description: 'Optional collection window, size cap, profile, session, and crash flags.' }],
+        returns: 'Path, byte length, SHA-256 digest, manifest, and disposer.',
+      },
+    ],
+  },
+  {
     key: 'directoryPicker',
     summary: 'Abstract directory-picking service.',
     description: 'Abstract directory-picking service. Subclass, implement `capability()`, and load the subclass as a plugin — it registers as `ctx.directoryPicker` (one implementation per context; loading a second throws, cordis\' standard duplicate-service behavior). The capability object must be stable for the service lifetime: consumers may capture it across calls.',
@@ -5399,6 +5435,54 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'DeveloperMessage',
     declaration: 'export interface DeveloperMessage extends MessageBase {\n    readonly role: \'developer\';\n}',
+  },
+  {
+    name: 'DiagnosticLogInput',
+    declaration: 'export interface DiagnosticLogInput {\n    readonly ts?: string | undefined;\n    readonly level: DiagnosticLogLevel;\n    readonly process?: DiagnosticProcess | undefined;\n    readonly module: string;\n    readonly event?: string | undefined;\n    readonly msg: string;\n    readonly sessionId?: string | undefined;\n    readonly turnId?: string | undefined;\n    readonly requestId?: string | undefined;\n    readonly traceId?: string | undefined;\n    readonly durationMs?: number | undefined;\n    readonly data?: Record<string, unknown> | undefined;\n    readonly error?: unknown;\n}',
+  },
+  {
+    name: 'DiagnosticLogLevel',
+    declaration: 'export type DiagnosticLogLevel = \'debug\' | \'info\' | \'warn\' | \'error\';',
+  },
+  {
+    name: 'DiagnosticLogSource',
+    declaration: 'export interface DiagnosticLogSource {\n    readonly dir?: string;\n    readonly file?: string;\n    readonly pattern?: RegExp;\n    readonly archiveDir: string;\n    readonly process?: DiagnosticProcess;\n    readonly maxFiles?: number;\n}',
+  },
+  {
+    name: 'DiagnosticProcess',
+    declaration: 'export type DiagnosticProcess = \'main\' | \'host\' | \'renderer\' | \'mcp\';',
+  },
+  {
+    name: 'DiagnosticsBundleOptions',
+    declaration: 'export interface DiagnosticsBundleOptions {\n    readonly windowHours?: number;\n    readonly maxCompressedBytes?: number;\n    readonly sessionId?: string;\n    readonly includeSession?: boolean;\n    readonly includeCrashes?: boolean;\n    readonly profile?: DiagnosticsBundleProfile;\n}',
+  },
+  {
+    name: 'DiagnosticsBundleProfile',
+    declaration: 'export type DiagnosticsBundleProfile = \'full\' | \'compact\';',
+  },
+  {
+    name: 'DiagnosticsBundleResult',
+    declaration: 'export interface DiagnosticsBundleResult {\n    readonly zipPath: string;\n    readonly sizeBytes: number;\n    readonly sha256: string;\n    readonly manifest: DiagnosticsManifest;\n    readonly dispose: () => Promise<void>;\n}',
+  },
+  {
+    name: 'DiagnosticsEnvironmentContributor',
+    declaration: 'export type DiagnosticsEnvironmentContributor = () => Record<string, unknown> | Promise<Record<string, unknown>>;',
+  },
+  {
+    name: 'DiagnosticsManifest',
+    declaration: 'export interface DiagnosticsManifest {\n    readonly schemaVersion: typeof DIAGNOSTICS_SCHEMA_VERSION;\n    readonly generatedAt: string;\n    readonly windowHours: number;\n    readonly profile: DiagnosticsBundleProfile;\n    readonly redactionVersion: typeof REDACTION_VERSION;\n    readonly hasSession: boolean;\n    readonly sessionId?: string;\n    readonly counts: DiagnosticsManifestCounts;\n    readonly modules: readonly string[];\n    readonly processes: readonly DiagnosticProcess[];\n    readonly topErrors: readonly DiagnosticsTopError[];\n    readonly files: readonly DiagnosticsManifestFile[];\n    readonly omitted: readonly string[];\n}',
+  },
+  {
+    name: 'DiagnosticsManifestCounts',
+    declaration: 'export interface DiagnosticsManifestCounts {\n    readonly totalLines: number;\n    readonly error: number;\n    readonly warn: number;\n    readonly info: number;\n    readonly debug: number;\n    readonly crashes: number;\n}',
+  },
+  {
+    name: 'DiagnosticsManifestFile',
+    declaration: 'export interface DiagnosticsManifestFile {\n    readonly path: string;\n    readonly bytes: number;\n    readonly lines?: number;\n    readonly truncated: boolean;\n}',
+  },
+  {
+    name: 'DiagnosticsTopError',
+    declaration: 'export interface DiagnosticsTopError {\n    readonly ts: string;\n    readonly level: \'error\' | \'warn\';\n    readonly process: DiagnosticProcess;\n    readonly module: string;\n    readonly event?: string;\n    readonly msg: string;\n    readonly sessionId?: string;\n    readonly requestId?: string;\n    readonly count: number;\n}',
   },
   {
     name: 'DiffCallView',

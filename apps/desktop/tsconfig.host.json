@@ -15,6 +15,9 @@
       "path": "../../packages/util/home-paths"
     },
     {
+      "path": "../../packages/host/diagnostics"
+    },
+    {
       "path": "../../packages/credentials/deepseek-account"
     },
     {

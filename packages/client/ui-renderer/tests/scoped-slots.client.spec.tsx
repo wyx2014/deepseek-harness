@@ -395,6 +395,30 @@ describe('child outlets and the renderSlot binding', () => {
     expect(view.container.textContent).toBe('alive')
     expect(view.container.querySelector('[data-slot-error]')).not.toBeNull()
   })
+
+  it('forwards slot boundary crashes to Electron diagnostics for Error, non-Error, and throwing sinks', () => {
+    const sent: Array<Record<string, unknown>> = []
+    vi.stubGlobal('dshDesktop', { diagnostics: { logRendererEvent: (e: Record<string, unknown>) => sent.push(e) } })
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const h = makeHost()
+      h.declare('k.list', { kind: 'list', scope: 'root' })
+      h.add('k.list', { component: () => { throw new Error('err-crash') }, options: { id: 'e1', order: 1 } })
+      h.add('k.list', { component: () => { throw 'string-crash' }, options: { id: 'e2', order: 2 } })
+      mountRoot(h, { 'k.list': { kind: 'list', scope: 'root' } }, renderSlot => renderSlot('k.list', {}))
+
+      vi.stubGlobal('dshDesktop', { diagnostics: { logRendererEvent: () => { throw new Error('ipc down') } } })
+      const h2 = makeHost()
+      h2.declare('k.list', { kind: 'list', scope: 'root' })
+      h2.add('k.list', { component: () => { throw new Error('throw-sink') }, options: { id: 'e3', order: 1 } })
+      mountRoot(h2, { 'k.list': { kind: 'list', scope: 'root' } }, renderSlot => renderSlot('k.list', {}))
+
+      expect(sent.filter(e => e.event === 'renderer.slot-error-boundary')).toHaveLength(2)
+    } finally {
+      spy.mockRestore()
+      vi.unstubAllGlobals()
+    }
+  })
 })
 
 describe('chain outlets and the renderSlotChain binding', () => {

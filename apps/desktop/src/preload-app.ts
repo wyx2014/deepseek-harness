@@ -2,7 +2,13 @@
 
 import type { DesktopShortcutInput, ShortcutConfigSnapshot, ShortcutSaveResult } from '@deepseek-ai/dsh-client-shortcuts/protocol'
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
-import { DESKTOP_IPC, SCHEME, type DshDesktopProductApi, type DesktopUpdatePresentation } from './ipc.ts'
+import {
+  DESKTOP_IPC,
+  SCHEME,
+  type DesktopDiagnosticsExportResult,
+  type DshDesktopProductApi,
+  type DesktopUpdatePresentation,
+} from './ipc.ts'
 import { PLATFORM_IPC } from './platform-ipc.ts'
 import { markDocumentPlatform, syncWindowFullscreen } from './preload-platform.ts'
 import { syncNativeTheme } from './preload-theme.ts'
@@ -29,6 +35,10 @@ function createProductApi(): DshDesktopProductApi {
         ipcRenderer.on(TPCOWORK_HUB_IPC.changed, receive)
         return () => { ipcRenderer.off(TPCOWORK_HUB_IPC.changed, receive) }
       },
+    },
+    diagnostics: {
+      logRendererEvent: (entry) => { ipcRenderer.send(DESKTOP_IPC.diagnosticsLogRenderer, entry) },
+      exportToFile: options => ipcRenderer.invoke(DESKTOP_IPC.diagnosticsExportToFile, options) as Promise<DesktopDiagnosticsExportResult>,
     },
     deviceInfo: () => ipcRenderer.invoke(DESKTOP_IPC.deviceInfo) as Promise<string>,
     notifications: {

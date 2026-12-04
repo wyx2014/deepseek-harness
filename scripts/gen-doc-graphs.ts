@@ -849,6 +849,14 @@ const SERVICE_ROLES: ServiceRole[] = [
     note: 'Plain node:http carrier: named-route registry, index transform taps, and the static dist fallback; web-transport plugins register their own routes.',
   },
   {
+    key: 'diagnostics',
+    pkg: 'host-diagnostics',
+    title: 'Host structured diagnostics and bundle export',
+    mode: 'core',
+    consumers: ['llm', 'mcp-client', 'tools', 'api-gateway', 'api-session-controller', 'host-webserver', 'sandbox-local'],
+    note: 'Owns local rolling JSONL logging, precision secret redaction, Cordis logger bridging, and user-initiated schema v2 diagnostic ZIP bundle collection behind ctx.diagnostics and POST /api/diagnostics.bundle.',
+  },
+  {
     key: 'webApp',
     pkg: 'web-app',
     title: 'Served Web GUI',

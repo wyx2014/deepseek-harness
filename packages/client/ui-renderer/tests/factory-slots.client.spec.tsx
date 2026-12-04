@@ -463,6 +463,26 @@ describe('Factory rendering', () => {
     await runtime.dispose()
   })
 
+  it('forwards factory boundary crashes to Electron diagnostics when available', async () => {
+    const sent: Array<Record<string, unknown>> = []
+    vi.stubGlobal('dshDesktop', { diagnostics: { logRendererEvent: (e: Record<string, unknown>) => sent.push(e) } })
+    const runtime = await SlotTestRuntime.create()
+    installLocale(runtime)
+    registerFactory(runtime, counterHandle)
+    await runtime.root.declare({}, ({ renderFactorySlot }: PropsRuntime<'root'> & PropsRenderFactories) => (
+      <>{renderFactorySlot('renderer.factory', { label: 'bad', crash: true })}</>
+    ))
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      runtime.renderRoot()
+      expect(sent.some(e => e.event === 'renderer.factory-error-boundary' && (e.data as { factoryName?: string })?.factoryName === 'renderer.factory')).toBe(true)
+    } finally {
+      spy.mockRestore()
+      vi.unstubAllGlobals()
+      await runtime.dispose()
+    }
+  })
+
   it('attributes a caller-selected local Component crash to its caller', async () => {
     const runtime = await SlotTestRuntime.create()
     installLocale(runtime)

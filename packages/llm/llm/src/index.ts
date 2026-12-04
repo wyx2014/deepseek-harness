@@ -671,16 +671,55 @@ export class LlmRuntime extends TypertRemoteService {
    */
   @Remote
   async testModel(provider: string, model: string, signal: AbortSignal): Promise<{ ok: boolean; message: string }> {
+    const startedAt = Date.now()
+    logLlmDiagnostic(this.ctx, {
+      level: 'info',
+      event: 'llm.test-model.start',
+      msg: `Testing model connectivity for ${provider}/${model}`,
+      data: { provider, model },
+    })
     const bounded = AbortSignal.any([signal, AbortSignal.timeout(15_000)])
     try {
       await this.resolveModelInfo(provider, model, bounded)
       for await (const chunk of this.stream({ provider, model, messages: [{ role: 'user', content: [{ type: 'text', text: 'Reply OK.' }] }], maxTokens: 32, signal: bounded })) {
         if (chunk.type !== 'finish') continue
-        if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') return { ok: false, message: chunk.reason.failure.message }
+        const durationMs = Math.max(0, Date.now() - startedAt)
+        if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') {
+          logLlmDiagnostic(this.ctx, {
+            level: 'warn',
+            event: 'llm.test-model.failed',
+            msg: `Model connectivity test failed for ${provider}/${model}: ${chunk.reason.failure.message}`,
+            durationMs,
+            data: { provider, model, reason: chunk.reason.kind, failureCode: chunk.reason.failure.code },
+          })
+          return { ok: false, message: chunk.reason.failure.message }
+        }
+        logLlmDiagnostic(this.ctx, {
+          level: 'info',
+          event: 'llm.test-model.completed',
+          msg: `Model connectivity test succeeded for ${provider}/${model}`,
+          durationMs,
+          data: { provider, model, finishReason: chunk.reason.kind },
+        })
         return { ok: true, message: '连接成功' }
       }
+      logLlmDiagnostic(this.ctx, {
+        level: 'warn',
+        event: 'llm.test-model.failed',
+        msg: `Model connectivity test ended without finish chunk for ${provider}/${model}`,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        data: { provider, model, reason: 'incomplete-stream' },
+      })
       return { ok: false, message: '连接结束，但未收到完整响应' }
     } catch (error: unknown) {
+      logLlmDiagnostic(this.ctx, {
+        level: 'error',
+        event: 'llm.test-model.failed',
+        msg: `Model connectivity test threw for ${provider}/${model}`,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        data: { provider, model, aborted: bounded.aborted },
+        error,
+      })
       return { ok: false, message: bounded.aborted ? '连接测试已取消或超时' : error instanceof Error ? error.message : '连接失败' }
     }
   }
@@ -1238,6 +1277,30 @@ interface PreparedDispatch {
   readonly config: LlmCallConfig
   readonly modelInfo: LlmResolvedModelInfo
   readonly dispatch: (options: GenerateOptions) => AsyncIterable<StreamChunk>
+}
+
+/** Structured LLM diagnostic record emitted at request, stream, retry, or connectivity-test boundaries. */
+export interface LlmDiagnosticEvent {
+  readonly level: 'debug' | 'info' | 'warn' | 'error'
+  readonly event?: string
+  readonly msg: string
+  readonly sessionId?: string
+  readonly requestId?: string
+  readonly durationMs?: number
+  readonly data?: Record<string, unknown>
+  readonly error?: unknown
+}
+
+/**
+ * Forward one structured LLM diagnostic event to the optional `diagnostics` service on `ctx`.
+ * @param ctx - Cordis context carrying an optional `diagnostics` service.
+ * @param event - Structured LLM diagnostic event payload.
+ */
+export function logLlmDiagnostic(ctx: Context, event: LlmDiagnosticEvent): void {
+  const diagnostics = ctx.get('diagnostics') as {
+    log(entry: LlmDiagnosticEvent & { readonly module: string }): void
+  } | undefined
+  diagnostics?.log({ ...event, module: 'llm' })
 }
 
 export default LlmRuntime

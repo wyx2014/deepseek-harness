@@ -4,10 +4,12 @@ import type { AddressInfo } from 'node:net'
 import { afterEach, beforeAll, afterAll, describe, expect, it } from 'vitest'
 import { getGlobalDispatcher } from 'undici'
 import {
+  activeProxySummary,
   clearedProxyEnv,
   installProxyFromEnvironment,
   proxyEnvironmentForChild,
   proxyRouteFor,
+  type ProxySummary,
 } from '../src/index.ts'
 import { PROXY_ENV_NAMES } from '../src/policy.ts'
 
@@ -454,5 +456,61 @@ describe('clearedProxyEnv', () => {
     const cleared = clearedProxyEnv()
     expect(Object.keys(cleared).sort()).toEqual([...PROXY_ENV_NAMES].sort())
     expect(Object.values(cleared).every(value => value === undefined)).toBe(true)
+  })
+})
+
+describe('activeProxySummary and onPolicy reporting', () => {
+  it('reports credential-free proxy hosts, bypass rules, extra CA certs, and direct mode', async () => {
+    const reported: ProxySummary[] = []
+    expect(activeProxySummary()).toMatchObject({ source: 'none' })
+
+    const withAuth = `http://alice:supersecret@${new URL(proxyUrl).host}`
+    const disposeFirst = await installProxyFromEnvironment(
+      env({ HTTP_PROXY: withAuth, HTTPS_PROXY: 'socks5://127.0.0.1:1080', NO_PROXY: 'localhost,.corp', NODE_EXTRA_CA_CERTS: '/etc/ssl/corp.pem' }),
+      () => {},
+      summary => reported.push(summary),
+    )
+    try {
+      expect(reported[0]).toEqual({
+        source: 'env',
+        httpProxy: proxyUrl,
+        noProxy: 'localhost,.corp,127.0.0.1,::1,[::1]',
+        extraCaCerts: true,
+      })
+      expect(activeProxySummary()).toMatchObject({ source: 'env', httpProxy: proxyUrl })
+
+      const disposeSecond = await installProxyFromEnvironment(
+        env({ HTTPS_PROXY: withAuth }),
+        () => {},
+        summary => reported.push(summary),
+      )
+      try {
+        expect(reported[1]).toEqual({
+          source: 'env',
+          httpsProxy: proxyUrl,
+          noProxy: 'localhost,127.0.0.1,::1,[::1]',
+          extraCaCerts: false,
+        })
+
+        const disposeDirect = await installProxyFromEnvironment(
+          env({}),
+          () => {},
+          summary => reported.push(summary),
+        )
+        try {
+          expect(reported[2]).toEqual({
+            source: 'none',
+            extraCaCerts: false,
+          })
+          expect(activeProxySummary()).toMatchObject({ source: 'none' })
+        } finally {
+          await disposeDirect()
+        }
+      } finally {
+        await disposeSecond()
+      }
+    } finally {
+      await disposeFirst()
+    }
   })
 })

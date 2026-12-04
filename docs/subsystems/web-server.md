@@ -160,6 +160,54 @@ Types: [Principal](typert.md)
 
 Source: [`packages/client/connection/src/rpc.ts`](../../packages/client/connection/src/rpc.ts)
 
+<a id="ctxdiagnostics--diagnosticsservice"></a>
+
+### `ctx.diagnostics` — `DiagnosticsService`
+
+Host Cordis service (`ctx.diagnostics`) owning local rolling JSONL persistence, environment contributors, custom log sources, and user-initiated ZIP bundle export.
+
+```ts cordis-catalog
+/**
+ * Append one structured diagnostic log entry to the active rolling JSONL log.
+ * MCP entries (`process === 'mcp'`) write to `mcp-YYYY-MM-DD.jsonl`; Host entries write to `host-YYYY-MM-DD.jsonl`.
+ * @param entry - Structured log input (redacted before persistence).
+ */
+log(entry: DiagnosticLogInput): void
+
+/**
+ * Apply redactionVersion 2 rules to arbitrary text.
+ * @param text - Raw input string.
+ * @returns Redacted string preserving diagnostic codes and IDs.
+ */
+maskSecrets(text: string): string
+
+/**
+ * Register an environment contributor merged into `environment.json` during bundle collection.
+ * @param id - Unique contributor identifier.
+ * @param contributor - Sync or async callback returning redacted environment metadata.
+ * @returns Disposer unregistering the contributor.
+ */
+registerEnvironmentContributor(id: string, contributor: DiagnosticsEnvironmentContributor): () => void
+
+/**
+ * Register an additional log file or directory collected into diagnostic bundles.
+ * @param id - Unique source identifier.
+ * @param source - Directory or single file definition and archive target.
+ * @returns Disposer unregistering the log source.
+ */
+registerLogSource(id: string, source: DiagnosticLogSource): () => void
+
+/**
+ * Collect a schema v2 diagnostic ZIP archive into `$DSH_HOME/tmp/diagnostics/diag-<uuid>.zip`.
+ * Callers own invoking `result.dispose()` after reading or streaming the archive.
+ * @param options - Optional collection window, size cap, profile, session, and crash flags.
+ * @returns Path, byte length, SHA-256 digest, manifest, and disposer.
+ */
+async collectBundle(options: DiagnosticsBundleOptions = {}): Promise<DiagnosticsBundleResult>
+```
+
+Source: [`packages/host/diagnostics/src/index.ts`](../../packages/host/diagnostics/src/index.ts)
+
 <a id="ctxwebapp--webapp"></a>
 
 ### `ctx.webApp` — `WebApp`

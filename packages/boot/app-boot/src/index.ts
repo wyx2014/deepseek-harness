@@ -1206,12 +1206,17 @@ export async function boot(
 ): Promise<Context> {
   const ctx = new Context()
   const startupLogs: StartupLogRecord[] = []
+  const startupReplayBuffer: Array<{ sn: number; ts: number; name: string; type: string; level: number; args: readonly unknown[] }> = []
+  Reflect.set(ctx, Symbol.for('dsh.appBoot.startupLogBuffer'), startupReplayBuffer)
   // The collector must outlive root disposal to retain asynchronous cleanup errors.
   const diagnostics = new Context()
   diagnostics.logger = ctx.logger
   diagnostics.logger.exporter({
     levels: { default: 2 },
-    export: ({ ts, name, type, args }) => {
+    export: ({ sn, ts, name, type, level, args }) => {
+      if (startupReplayBuffer.length < 1000) {
+        startupReplayBuffer.push({ sn, ts, name, type, level, args })
+      }
       if (type === 'warn' || type === 'error') startupLogs.push({ ts, name, type, args })
     },
   })

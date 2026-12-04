@@ -1,0 +1,37 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/host/diagnostics/README.md
+/:
+  en: 679a3be5eac61d8a
+  zh: fa1b64147373f1fa
+/deepseek-ai-dsh-host-diagnostics:
+  en: 07dd002898ac29a7
+  zh: 2c05cac81045d512
+/deepseek-ai-dsh-host-diagnostics/summary:
+  en: edda4f6593731478
+  zh: 8be93e87c2441c5a
+/deepseek-ai-dsh-host-diagnostics/table-of-contents:
+  en: d152484eb41ac6b4
+  zh: 09388d293f9be9cb
+/deepseek-ai-dsh-host-diagnostics/use-this-package:
+  en: 1fc4bb73cff91d28
+  zh: 00aa2b2de3411b81
+/deepseek-ai-dsh-host-diagnostics/understand-the-implementation:
+  en: 4639ad90c33fb11b
+  zh: 2d59d3ce19b109cb
+/deepseek-ai-dsh-host-diagnostics/further-exploration:
+  en: de1224df10cf7c76
+  zh: 05e54c84045d7f79
+/deepseek-ai-dsh-host-diagnostics/model-experience:
+  en: 43f52c02cff9109e
+  zh: 59b958a1607c53fa
+/deepseek-ai-dsh-host-diagnostics/model-experience/kv-cache-effect:
+  en: 081ff8e0e0d3f06d
+  zh: 161657c1b84584d9
+/deepseek-ai-dsh-host-diagnostics/known-limitations-and-deferred-work:
+  en: b4a4b782b03723ef
+  zh: 678892326750921a
+/deepseek-ai-dsh-host-diagnostics/known-limitations-and-deferred-work/dev-note:
+  en: 0a1253c6f7b5e8b9
+  zh: 9f56528562c7c914

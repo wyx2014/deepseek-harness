@@ -24,8 +24,122 @@ import { createTransport } from './transport.ts'
 import { syncTools } from './tools.ts'
 import type { ToolBridgeOptions, ToolDisposers } from './tools.ts'
 import type { Config } from './index.ts'
-import { sanitizeMcpError } from './redact.ts'
+import { sanitizeMcpError, sanitizeMcpErrorForDiagnostics, sanitizeMcpText } from './redact.ts'
 import { scopeOf, scopeTarget } from '@deepseek-ai/dsh-scope'
+
+interface McpDiagnosticSink {
+  log(entry: {
+    readonly level: 'debug' | 'info' | 'warn' | 'error'
+    readonly process?: 'main' | 'host' | 'renderer' | 'mcp'
+    readonly module: string
+    readonly event?: string
+    readonly msg: string
+    readonly durationMs?: number
+    readonly data?: Record<string, unknown>
+    readonly error?: unknown
+  }): void
+}
+
+const STDERR_RATE_WINDOW_MS = 10_000
+const STDERR_RATE_MAX_LINES = 60
+const STDERR_MAX_LINE_CHARS = 4_096
+
+function extractHttpStatus(error: unknown): number | undefined {
+  if (typeof error !== 'object' || error === null) return undefined
+  const record = error as { status?: unknown; statusCode?: unknown; code?: unknown }
+  for (const candidate of [record.status, record.statusCode, record.code]) {
+    if (typeof candidate === 'number' && Number.isInteger(candidate) && candidate >= 100 && candidate <= 599) {
+      return candidate
+    }
+  }
+  return undefined
+}
+
+function attachStdioStderr(
+  transport: Transport,
+  config: Config,
+  ctx: Context,
+  generationNumber: number,
+): (() => void) | undefined {
+  const stderr = 'stderr' in transport
+    ? (transport as { stderr?: NodeJS.ReadableStream | null }).stderr
+    : undefined
+  if (stderr === undefined || stderr === null) return undefined
+  let buffer = ''
+  let windowStart = Date.now()
+  let windowCount = 0
+  let suppressed = 0
+  let detached = false
+
+  const emitLine = (rawLine: string): void => {
+    const trimmed = rawLine.replace(/\r$/u, '')
+    if (trimmed.length === 0) return
+    const diagnostics = ctx.get('diagnostics') as McpDiagnosticSink | undefined
+    if (diagnostics === undefined) return
+    const now = Date.now()
+    if (now - windowStart >= STDERR_RATE_WINDOW_MS) {
+      if (suppressed > 0) {
+        diagnostics.log({
+          level: 'warn',
+          process: 'mcp',
+          module: 'mcp',
+          event: 'mcp.stderr.suppressed',
+          msg: `MCP server "${config.serverName}" stderr rate-limited (${String(suppressed)} line(s) suppressed)`,
+          data: { serverName: config.serverName, transport: 'stdio', generation: generationNumber, suppressed },
+        })
+        suppressed = 0
+      }
+      windowStart = now
+      windowCount = 0
+    }
+    if (windowCount >= STDERR_RATE_MAX_LINES) {
+      suppressed += 1
+      return
+    }
+    windowCount += 1
+    const msg = sanitizeMcpText(trimmed, config, STDERR_MAX_LINE_CHARS)
+    diagnostics.log({
+      level: 'warn',
+      process: 'mcp',
+      module: 'mcp',
+      event: 'mcp.stderr',
+      msg,
+      data: { serverName: config.serverName, transport: 'stdio', generation: generationNumber },
+    })
+  }
+
+  const onData = (chunk: Buffer | string): void => {
+    const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+    buffer += text
+    let newlineIndex = buffer.indexOf('\n')
+    while (newlineIndex !== -1) {
+      emitLine(buffer.slice(0, newlineIndex))
+      buffer = buffer.slice(newlineIndex + 1)
+      newlineIndex = buffer.indexOf('\n')
+    }
+    if (buffer.length > STDERR_MAX_LINE_CHARS) {
+      emitLine(buffer)
+      buffer = ''
+    }
+  }
+
+  const onEnd = (): void => {
+    if (buffer.length > 0) {
+      emitLine(buffer)
+      buffer = ''
+    }
+  }
+
+  stderr.on('data', onData)
+  stderr.once('end', onEnd)
+  return () => {
+    if (detached) return
+    detached = true
+    onEnd()
+    stderr.off('data', onData)
+    stderr.off('end', onEnd)
+  }
+}
 
 /** Value-only connection observation; never contains transport or credential values. */
 export interface McpConnectionStatus {
@@ -153,6 +267,7 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     serverName: config.serverName,
     toolCallTimeoutMs: config.toolCallTimeoutMs,
     redactError: error => sanitizeMcpError(error, config, false),
+    redactDiagnosticError: error => sanitizeMcpErrorForDiagnostics(error, config),
   }
   // The initial sync uses 'throw' when failOnStartupError is configured, so
   // a registration conflict propagates to the startup-await path. Re-syncs
@@ -313,14 +428,38 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
       },
     )
     const closed: PromiseWithResolvers<void> = Promise.withResolvers()
+    const connectStartedAt = Date.now()
+    const logMcp = (entry: Parameters<McpDiagnosticSink['log']>[0]): void => {
+      const diagnostics = ctx.get('diagnostics') as McpDiagnosticSink | undefined
+      diagnostics?.log(entry)
+    }
     let attemptSettled = false
     let closeObserved = false
     let transport: Transport | undefined
+    let detachStderr: (() => void) | undefined
     const hasClosed = (): boolean => closeObserved
     client = generation
     closeClient = closeGeneration
+    generation.onerror = (error) => {
+      if (disposed) return
+      logMcp({
+        level: 'error',
+        process: 'mcp',
+        module: 'mcp',
+        event: 'mcp.transport.error',
+        msg: `${label}: transport error`,
+        data: {
+          serverName: config.serverName,
+          transport: config.transport,
+          generation: generationNumber,
+          ...extractHttpStatus(error) === undefined ? {} : { httpStatus: extractHttpStatus(error) },
+        },
+        error: sanitizeMcpErrorForDiagnostics(error, config),
+      })
+    }
     generation.onclose = () => {
       closeObserved = true
+      detachStderr?.()
       closed.resolve()
       // A failed connect owns its close barrier in the catch path below. An
       // established generation can transition down directly from this signal.
@@ -332,9 +471,14 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
       try {
         await (attached ? generation.close() : transport?.close())
       } catch (_error) {
-        if (!attached) return hasClosed()
+        if (!attached) {
+          detachStderr?.()
+          return hasClosed()
+        }
       }
-      return !attached || hasClosed() || await waitForClose(closed.promise)
+      const quiesced = !attached || hasClosed() || await waitForClose(closed.promise)
+      detachStderr?.()
+      return quiesced
     }
     async function refreshTools(): Promise<void> {
       if (!isCurrent(generation)) return
@@ -347,8 +491,17 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     }
     let syncingInitialTools = false
     let instructions: string
+    logMcp({
+      level: 'info',
+      process: 'mcp',
+      module: 'mcp',
+      event: 'mcp.connect.start',
+      msg: `${label}: connecting (${config.transport}, generation ${String(generationNumber)})`,
+      data: { serverName: config.serverName, transport: config.transport, generation: generationNumber, startup },
+    })
     try {
       transport = createTransport(config)
+      detachStderr = attachStdioStderr(transport, config, ctx, generationNumber)
       await generation.connect(transport)
       if (hasClosed()) {
         attemptSettled = true
@@ -376,6 +529,24 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
       // Disposal clears current ownership before it closes the generation, so
       // only a live supervisor reports an attempt failure.
       if (isCurrent(generation)) {
+        const httpStatus = extractHttpStatus(error)
+        logMcp({
+          level: fallbackToLegacy ? 'warn' : 'error',
+          process: 'mcp',
+          module: 'mcp',
+          event: fallbackToLegacy ? 'mcp.connect.fallback' : 'mcp.connect.failed',
+          msg: fallbackToLegacy
+            ? `${label}: falling back from modern to legacy protocol negotiation`
+            : `${label}: connection attempt failed`,
+          durationMs: Math.max(0, Date.now() - connectStartedAt),
+          data: {
+            serverName: config.serverName,
+            transport: config.transport,
+            generation: generationNumber,
+            ...httpStatus === undefined ? {} : { httpStatus },
+          },
+          error: sanitizeMcpErrorForDiagnostics(error, config),
+        })
         ctx.logger.warn(
           fallbackToLegacy
             ? `${label}: modern 2026-07-28 tools/list validation failed (${sanitizeMcpError(error, config)}); falling back to legacy negotiation`
@@ -401,6 +572,21 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     serverInstructions = instructions
     connectedAt = Date.now()
     publish('connected')
+    logMcp({
+      level: 'info',
+      process: 'mcp',
+      module: 'mcp',
+      event: 'mcp.connect.completed',
+      msg: `${label}: connected (${String(disposers.size)} tool(s))`,
+      durationMs: Math.max(0, connectedAt - connectStartedAt),
+      data: {
+        serverName: config.serverName,
+        transport: config.transport,
+        generation: generationNumber,
+        protocolEra: generation.getProtocolEra(),
+        toolCount: disposers.size,
+      },
+    })
     if (failedAttempts > 0) ctx.logger.info(`${label}: reconnected and re-synced tools (attempt ${failedAttempts}/${policy.maxAttempts})`)
   }
 

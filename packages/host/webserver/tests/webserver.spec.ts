@@ -764,4 +764,46 @@ describe('real Loader composition', () => {
     expect(fiber?.state).toBe(FiberState.FAILED)
     await expect(fiber?.await()).rejects.toThrow('EADDRINUSE')
   })
+
+  it('logs structured http.request.failed diagnostics on 5xx responses when diagnostics service is mounted', async () => {
+    const ctx = await loadComposition()
+    const entries: Array<Record<string, unknown>> = []
+    ctx.webServer.register({
+      kind: 'exact',
+      path: '/fail-500',
+      handler: (_req, res) => {
+        res.writeHead(502)
+        res.end('bad gateway')
+      },
+    })
+    ctx.webServer.register({
+      kind: 'exact',
+      path: '/ok-200',
+      handler: (_req, res) => {
+        res.writeHead(200)
+        res.end('ok')
+      },
+    })
+    // Before diagnostics service is mounted, 5xx still finishes cleanly without throwing.
+    const resWithoutDiag = await fetch(`http://127.0.0.1:${String(ctx.webServer.port)}/fail-500`)
+    expect(resWithoutDiag.status).toBe(502)
+
+    ctx.provide('diagnostics')
+    ctx.set('diagnostics', { log: (entry: Record<string, unknown>) => entries.push(entry) })
+
+    const okRes = await fetch(`http://127.0.0.1:${String(ctx.webServer.port)}/ok-200`)
+    expect(okRes.status).toBe(200)
+    expect(entries).toHaveLength(0)
+
+    const failRes = await fetch(`http://127.0.0.1:${String(ctx.webServer.port)}/fail-500?token=secret`)
+    expect(failRes.status).toBe(502)
+    expect(entries).toEqual([
+      expect.objectContaining({
+        level: 'error',
+        module: 'network',
+        event: 'http.request.failed',
+        data: { method: 'GET', path: '/fail-500', httpStatus: 502 },
+      }),
+    ])
+  })
 })

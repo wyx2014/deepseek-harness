@@ -150,6 +150,7 @@ export class DesktopMandatoryUpdatePolicy {
     private readonly request: typeof fetch = fetch,
     private readonly client: () => AccountClientMetadata,
     private readonly random: () => number = Math.random,
+    private readonly onFailure?: (scenario: string, error: unknown) => void,
   ) {
     if (valid(this.client().version) === null || valid(identity.bundledDshVersion) === null
       || (identity.platform === 'win32' && identity.arch !== 'x64')) throw new Error('desktop policy: invalid installed client identity')
@@ -199,9 +200,11 @@ export class DesktopMandatoryUpdatePolicy {
         const state = parsePolicy(body, response.ok, this.config)
         this.failures = 0
         this.setState(state)
-      } catch {
+      } catch (error) {
         // Transport, JSON, and protocol failures retain any previously established block.
         this.failures++
+        if (this.onFailure !== undefined) this.onFailure(scenario, error)
+        else console.warn(`desktop policy: check (${scenario}) failed`, error)
         this.setState({ ...this.current, checking: false, error: 'unavailable' })
       } finally {
         clearTimeout(timeout)

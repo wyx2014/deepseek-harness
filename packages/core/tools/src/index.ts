@@ -1582,6 +1582,7 @@ export class ToolRuntime extends Service {
       return toolAbortedBeforeDispatchResult()
     }
     exec.signal = signal
+    const startedAt = Date.now()
     try {
       const tool = this.resolveExecution(exec.name, exec.agent, exec.parent !== undefined)
       if (!tool) throw new ToolNotFoundError(exec.name)
@@ -1592,6 +1593,34 @@ export class ToolRuntime extends Service {
         ? toolAbortedResult(result)
         : result
     } catch (error: unknown) {
+      const diagnostics = this.ctx.get('diagnostics') as {
+        log(entry: {
+          readonly level: 'debug' | 'info' | 'warn' | 'error'
+          readonly module: string
+          readonly event?: string
+          readonly msg: string
+          readonly sessionId?: string
+          readonly durationMs?: number
+          readonly data?: Record<string, unknown>
+          readonly error?: unknown
+        }): void
+      } | undefined
+      const info = errorInfo(error)
+      diagnostics?.log({
+        level: 'error',
+        module: 'tool',
+        event: 'tool.execution.failed',
+        msg: `Tool "${exec.name}" failed: ${errorMessage(error)}`,
+        ...exec.agent === undefined ? {} : { sessionId: String(exec.agent.id) },
+        durationMs: Math.max(0, Date.now() - startedAt),
+        data: {
+          toolName: exec.name,
+          callId: String(exec.callId),
+          rootCallId: String(exec.rootCallId),
+          ...info === undefined ? {} : { errorCode: info.code },
+        },
+        error,
+      })
       return toolErrorResult(error)
     } finally {
       fused.dispose()

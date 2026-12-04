@@ -26,6 +26,9 @@
       "path": "../../packages/client/connection/tsconfig.host.json"
     },
     {
+      "path": "../../packages/host/diagnostics"
+    },
+    {
       "path": "../../packages/host/webserver"
     },
     {
