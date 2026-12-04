@@ -305,6 +305,8 @@ export type ConsumeTokenGuard = ConsumeTokenRequest['guard']
 export interface InputState {
   /** Clipboard-text projection of the editor document (chips expanded to their clipboard form). */
   readonly draft: string
+  /** Present when the editor contains only references retained across sends and whitespace. */
+  readonly onlyRetainedReferences?: true
   /** Ordered runtime-only attachment ids; browser objects stay in ConversationController. */
   readonly attachmentIds: readonly DraftAttachmentId[]
   /** Monotonic editor revision (span CAS compares against this). */

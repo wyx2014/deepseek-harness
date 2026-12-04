@@ -160,6 +160,8 @@ export interface EditorProjection {
   readonly clipboardText: string
   /** InputState-compatible occurrence view (clipboardText coordinates). */
   readonly occurrences: readonly Occurrence[]
+  /** At least one retained reference, with no other content besides whitespace. */
+  readonly onlyRetainedReferences: boolean
   /** Range selection in detect coordinates (ordered); null while absent or non-range. */
   readonly selection: { readonly start: number; readonly end: number } | null
   /** Collapsed caret in detect coordinates; null while the selection is absent or ranged. */
@@ -195,17 +197,27 @@ export function $detectOffsetOfPoint(layout: ComposerLayout, point: Point): numb
  * Project the composer document and its caret.
  * @param idOf - stable occurrence-id assignment per chip NodeKey (the shell
  * owns the map so ids survive across projections of the same node).
- * @returns the three-view projection product.
+ * @param retainedSources - owners whose reference chips survive a send.
+ * @returns the editor projection.
  */
-export function $projectComposer(idOf: (key: NodeKey) => number): EditorProjection {
+export function $projectComposer(
+  idOf: (key: NodeKey) => number,
+  retainedSources?: ReadonlySet<string>,
+): EditorProjection {
   const layout = $composerLayout()
   const occurrences: Occurrence[] = []
+  let hasUnretainedContent = false
   for (const segment of layout.segments) {
-    if (segment.kind !== 'chip' || !$isReferenceChipNode(segment.node)) continue
     const chip = segment.node
+    if (!$isReferenceChipNode(chip)) {
+      hasUnretainedContent ||= (chip?.getTextContent().trim() ?? '') !== ''
+      continue
+    }
+    const source = chip.getSource()
+    hasUnretainedContent ||= retainedSources?.has(source) !== true
     occurrences.push({
       occurrenceId: idOf(chip.getKey()),
-      source: chip.getSource(),
+      source,
       ref: chip.getReference(),
       offset: segment.clipboardStart,
       length: segment.clipboardLength,
@@ -229,6 +241,7 @@ export function $projectComposer(idOf: (key: NodeKey) => number): EditorProjecti
     detectText: layout.detectText,
     clipboardText: layout.clipboardText,
     occurrences,
+    onlyRetainedReferences: !hasUnretainedContent && occurrences.length > 0,
     selection: range,
     caret: range !== null && range.start === range.end ? range.start : null,
     command: $isCommandChipNode(lead) ? lead.getClaim() : undefined,

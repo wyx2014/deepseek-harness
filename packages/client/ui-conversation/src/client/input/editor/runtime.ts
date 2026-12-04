@@ -63,7 +63,8 @@ export class DraftEditorRuntime {
   /** The editor bound by the Composer's contenteditable host. */
   readonly editor: LexicalEditor
   private projected: EditorProjection = {
-    detectText: '', clipboardText: '', occurrences: [], selection: null, caret: null, command: undefined,
+    detectText: '', clipboardText: '', occurrences: [], onlyRetainedReferences: false,
+    selection: null, caret: null, command: undefined,
   }
   /** Stable occurrence ids per chip NodeKey (undo restores keys, so ids survive it too). */
   private readonly occurrenceIds = new Map<NodeKey, number>()
@@ -183,7 +184,7 @@ export class DraftEditorRuntime {
   refreshProjection(): EditorProjection {
     const prev = this.projected
     this.projected = this.editor.getEditorState().read(() =>
-      $projectComposer(key => this.occurrenceIdOf(key)))
+      $projectComposer(key => this.occurrenceIdOf(key), this.retainedReferenceSources))
     return prev
   }
 
@@ -374,6 +375,7 @@ export class DraftEditorRuntime {
    * @param references - next selection; additions follow the live caret.
    */
   syncReferences(source: string, references: readonly ReferenceInsert[]): void {
+    const newlyRetained = !this.retainedReferenceSources.has(source)
     this.retainedReferenceSources.add(source)
     const expected = new Map(references.map(reference => [reference.ref, reference]))
     this.applyEdit(() => {
@@ -389,6 +391,9 @@ export class DraftEditorRuntime {
           expected.delete(node.getReference())
           if (node.getLabel() !== next.label || node.getAppearance() !== next.appearance || node.getTextContent() !== next.clipboardText) {
             node.replace($createReferenceChipNode(next))
+          } else if (newlyRetained) {
+            // An already-restored reference can become retained without changing its content.
+            node.markDirty()
           }
         }
       }

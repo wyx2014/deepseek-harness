@@ -1063,6 +1063,53 @@ describe('running and lock semantics', () => {
     expect(stop).toHaveBeenCalledTimes(1)
   })
 
+  it('running keeps Stop with a retained selection and switches to Send for new content', () => {
+    const attachment = {
+      kind: 'image' as const, id: 'draft-1' as DraftAttachmentId,
+      file: new File([Uint8Array.of(1)], 'pixel.png', { type: 'image/png' }), previewUrl: 'blob:pixel',
+    }
+    const { button, session, shell, sink, stop } = bench({ running: true, attachments: [attachment] })
+    const selection = { source: 'capability', ref: 'summary', label: 'Summary', clipboardText: '#SKILL[summary]' }
+    act(() => { shell.syncReferences(selection.source, [selection]) })
+    expect(button.getAttribute('aria-label')).toBe('排队发送')
+
+    act(() => { shell.removeAttachment(attachment.id) })
+    expect(button.getAttribute('aria-label')).toBe('停止生成')
+    fireEvent.click(button)
+    expect(stop).toHaveBeenCalledTimes(1)
+    expect(sink).not.toHaveBeenCalled()
+    const retained = shell.draftSnapshot
+    expect(retained.references).toHaveLength(1)
+
+    act(() => { shell.paste('A follow-up') })
+    expect(button.getAttribute('aria-label')).toBe('排队发送')
+    act(() => { shell.setDraft(retained) })
+    expect(button.getAttribute('aria-label')).toBe('停止生成')
+    act(() => {
+      shell.addFiles([{ source: 'file', ref: 'note.txt', label: 'note.txt', clipboardText: '@note.txt' }], [])
+    })
+    expect(button.getAttribute('aria-label')).toBe('排队发送')
+
+    act(() => {
+      shell.setDraft(retained)
+      session.set(snapshotOf({ running: false }))
+    })
+    expect(button.getAttribute('aria-label')).toBe('发送消息')
+    expect(button.disabled).toBe(false)
+  })
+
+  it('updates the running button when a restored reference becomes retained', () => {
+    const { button, shell } = bench({ running: true })
+    const reference = { source: 'capability', ref: 'summary', label: 'Summary', clipboardText: '#SKILL[summary]' }
+    act(() => { shell.addFiles([reference], []) })
+    expect(button.getAttribute('aria-label')).toBe('排队发送')
+    const { draftRev } = shell.snapshot
+
+    act(() => { shell.syncReferences(reference.source, [reference]) })
+    expect(button.getAttribute('aria-label')).toBe('停止生成')
+    expect(shell.snapshot.draftRev).toBe(draftRev)
+  })
+
   it('running Send follows the busy-state Steer preference and labels the delivery', () => {
     const { button, sink } = bench({ running: true, busyEnter: 'steer', draft: '按钮插话' })
     expect(button.getAttribute('aria-label')).toBe('插话发送')

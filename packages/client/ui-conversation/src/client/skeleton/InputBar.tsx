@@ -314,16 +314,17 @@ export const InputBar = memo(function InputBar({
     }
   }
 
-  // An ordinary running session keeps Stop while the composer is empty or
-  // owner-blocked; an actionable draft gets the busy Send action, delivered
-  // through the same mode plain Enter resolves to. The label names that mode
-  // only when the click would deliver a plain message right now — an enabled
+  // An ordinary running session keeps Stop while the composer is empty, holds
+  // only retained references, or is owner-blocked. An actionable draft gets
+  // the busy Send action through the same mode plain Enter resolves to. The
+  // label names that mode only when the click would deliver a plain message right now — an enabled
   // button (no pending upload) over a non-empty draft that is neither a
   // claimed command nor a `/` line headed for adjudication — so it never
   // describes a delivery the click cannot or does not perform; every other
   // state keeps plain Send. A continuable child keeps Send primary and
   // exposes Stop independently.
-  const primaryStops = running && subagent === null && (empty || blocked !== undefined)
+  const retainedSelectionOnly = input?.onlyRetainedReferences === true && attachments.length === 0
+  const primaryStops = running && subagent === null && (empty || retainedSelectionOnly || blocked !== undefined)
   // Disabled native buttons may omit mouseleave; their tooltip must close from state.
   const primaryDisabled = primaryStops ? stop === undefined : empty || disabled || machineBusy || uploadsPending
   const interruptible = running && continuable

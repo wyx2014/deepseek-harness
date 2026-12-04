@@ -201,6 +201,8 @@ export class SessionInputShell implements SessionInput {
         this.failedRestoreRev = undefined
       }
       this.dispatchRun(({ type: 'draft-changed', command: this.projection.command }))
+    } else if (prev.onlyRetainedReferences !== this.projection.onlyRetainedReferences) {
+      this.publish()
     }
     const caret = this.projection.caret
     if (caret !== null) {
@@ -946,6 +948,7 @@ export class SessionInputShell implements SessionInput {
     const core = this.core.state
     return {
       draft: this.projection.clipboardText,
+      ...(this.projection.onlyRetainedReferences ? { onlyRetainedReferences: true } : {}),
       attachmentIds: this.attachmentIds,
       draftRev: this.rev,
       phase: core.phase,
