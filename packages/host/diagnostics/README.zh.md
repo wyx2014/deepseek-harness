@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-提供本地结构化 JSONL 诊断日志（`host-YYYY-MM-DD.jsonl` 与 `mcp-YYYY-MM-DD.jsonl`）、敏感信息精准脱敏（`redactionVersion: 2`）、覆盖 `ERROR`/`INFO`/`WARN` 的 Cordis 日志桥接，以及通过 `ctx.diagnostics` 和 `POST /api/diagnostics.bundle` 暴露的用户主动式 schema v2 诊断包 ZIP 导出能力。本包绝不执行任何静默自动上报，仅在用户或调用方显式触发时生成诊断包。
+提供本地结构化 JSONL 诊断日志（`host-YYYY-MM-DD.jsonl`）、敏感信息精准脱敏（`redactionVersion: 2`）、覆盖 `ERROR`/`INFO`/`WARN` 的 Cordis 日志桥接，以及通过 `ctx.diagnostics` 和 `POST /api/diagnostics.bundle` 暴露的用户主动式单档 10 MiB schema v2 诊断包 ZIP 导出能力。本包绝不执行任何静默自动上报，仅在用户或调用方显式触发时生成诊断包。
 
 ## 目录
 
@@ -36,24 +36,7 @@ kind: "package-reference"
     desktopLogsDir: !!js process.env.DSH_DESKTOP_LOGS_DIR
 ```
 
-| 字段 | 默认值 | 含义 |
-|---|---|---|
-| `logsDir` | `$DSH_HOME/logs/host` | Host 与 MCP 滚动 JSONL 日志目录 |
-| `tmpDir` | `$DSH_HOME/tmp/diagnostics` | 生成 `diag-<uuid>.zip` 临时诊断包的目录 |
-| `desktopLogsDir` | `DSH_DESKTOP_LOGS_DIR` | 可选 Electron 桌面日志目录，包含 `main-*.jsonl`、`renderer-*.jsonl`、`runtime-env.json` 与 `crash-*.log` |
-| `maxFileBytes` | `10485760` | 触发按日轮转（`.1` / `.2`）的单文件字节上限 |
-| `maxTotalBytes` | `209715200` | `logsDir` 内受管滚动日志总容量上限 |
-| `retentionDays` | `7` | 受管日志文件按天保留上限，超期清理最旧文件 |
-| `maxEntryChars` | `16384` | 单个字符串截断前的 UTF-16 码点上限 |
-| `loggerLevel` | `warn` | Cordis 日志导出级别（`warn` 覆盖 `ERROR`/`INFO`/`WARN`；`debug` 额外包含 `DEBUG`） |
-| `captureStderr` | `true` | 将 Host `process.stderr` 输出捕获为脱敏后的结构化 `warn` 日志 |
-| `maxCompressedBytes` | `52428800` | `profile: 'full'` 诊断包默认压缩体积上限（50 MiB） |
-| `compactMaxCompressedBytes` | `8388608` | `profile: 'compact'` 诊断包默认压缩体积上限（8 MiB） |
-| `maxCrashFiles` | `5` | 单个诊断包最多纳入的崩溃报告份数 |
-| `maxPnpmLogFiles` | `5` | 单个诊断包最多纳入的近期失败插件管理器 `pnpm.log` 份数 |
-| `tmpTtlMs` | `3600000` | 清理遗留临时诊断包的超时时长 |
-
-插件可注入或读取 `ctx.get('diagnostics')` 来写入结构化日志（`log`）、执行精准脱敏（`maskSecrets`）、向 `environment.json` 注册环境贡献者（`registerEnvironmentContributor`）、挂载额外日志源（`registerLogSource`）或采集诊断包（`collectBundle`）。当挂载 `connection` 时，本包自动注册鉴权路由 `POST /api/diagnostics.bundle`，以 `Cache-Control: no-store` 流式返回 ZIP 并在传输结束或中止后自动删除临时文件。
+保留时长、日志级别、`captureStderr` 及 10 MiB 诊断包上限等全部配置项见[配置目录](../../../docs/config-catalog.zh.md)。插件可注入或读取 `ctx.get('diagnostics')` 来写入结构化日志（`log`）、执行精准脱敏（`maskSecrets`）、向 `environment.json` 注册环境贡献者（`registerEnvironmentContributor`）、挂载额外日志源（`registerLogSource`）或采集诊断包（`collectBundle`）。当挂载 `connection` 时，本包自动注册鉴权路由 `POST /api/diagnostics.bundle`，以 `Cache-Control: no-store` 流式返回 ZIP 并在传输结束或中止后自动删除临时文件。
 
 -----
 
@@ -63,7 +46,7 @@ kind: "package-reference"
 <details>
 <summary>实现细节 — 点击展开</summary>
 
-`RollingJsonlWriter` 以 `0o600` 权限写入脱敏后的 UTF-8 JSONL 行，超过 `maxFileBytes` 时按日轮转并按 `retentionDays` 与 `maxTotalBytes` 清理最旧文件。`attachCordisFileExporter` 显式配置 `levels: { default: LoggerLevel.WARN }`（或 `LoggerLevel.DEBUG`）以规避 Cordis 默认 `INFO(1)` 丢弃 `WARN(2)` 的问题，并按序号去重回放启动前缓冲。`collectDiagnosticBundle` 严格执行 `P0 > P1 > P2` 分级配额，确保大量 `info`/`debug` 不会挤掉任何 `error`/`warn`、崩溃报告、`environment.json` 或 `manifest.json`，并在导出会话时跳过大型二进制媒体原文件。
+`RollingJsonlWriter` 以 `0o600` 权限写入脱敏后的 UTF-8 JSONL 行，超过 `maxFileBytes` 时按日轮转并按 `retentionDays` 与 `maxTotalBytes` 清理最旧文件，并在 `DiagnosticsService` 接管早期日志器时通过 `reconfigure()` 热更新配置。`attachCordisFileExporter` 显式配置 `levels: { default: LoggerLevel.WARN }`（或 `LoggerLevel.DEBUG`）以规避 Cordis 默认 `INFO(1)` 丢弃 `WARN(2)` 的问题，并按序号去重回放启动前缓冲。`collectDiagnosticBundle` 先按 `mtime` 与 `windowHours` 预过滤日志文件，对会话 JSONL 对象执行结构化脱敏以避免破坏 JSON 转义，在单遍流式压缩内按时间从旧到新统一裁剪日志并记录 `omittedTimeRange` 以严格满足单档 10 MiB 上限，通过引用计数 single-flight 合并并发打包请求，且在导出会话时跳过大型二进制媒体原文件。
 
 </details>
 

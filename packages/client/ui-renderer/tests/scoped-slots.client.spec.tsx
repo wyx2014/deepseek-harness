@@ -396,28 +396,22 @@ describe('child outlets and the renderSlot binding', () => {
     expect(view.container.querySelector('[data-slot-error]')).not.toBeNull()
   })
 
-  it('forwards slot boundary crashes to Electron diagnostics for Error, non-Error, and throwing sinks', () => {
+  it('forwards slot boundary crashes to Electron diagnostics for Error, non-Error, circular, and throwing sinks', () => {
     const sent: Array<Record<string, unknown>> = []
-    vi.stubGlobal('dshDesktop', { diagnostics: { logRendererEvent: (e: Record<string, unknown>) => sent.push(e) } })
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    vi.stubGlobal('dshDesktop', { diagnostics: { logRendererEvent: (e: Record<string, unknown>) => { sent.push(e) } } })
     try {
-      const h = makeHost()
-      h.declare('k.list', { kind: 'list', scope: 'root' })
+      const h = makeHost(); h.declare('k.list', { kind: 'list', scope: 'root' })
       h.add('k.list', { component: () => { throw new Error('err-crash') }, options: { id: 'e1', order: 1 } })
       h.add('k.list', { component: () => { throw 'string-crash' }, options: { id: 'e2', order: 2 } })
+      h.add('k.list', { component: () => { const c: Record<string, unknown> = {}; c.self = c; throw c }, options: { id: 'e3', order: 3 } })
       mountRoot(h, { 'k.list': { kind: 'list', scope: 'root' } }, renderSlot => renderSlot('k.list', {}))
-
       vi.stubGlobal('dshDesktop', { diagnostics: { logRendererEvent: () => { throw new Error('ipc down') } } })
-      const h2 = makeHost()
-      h2.declare('k.list', { kind: 'list', scope: 'root' })
-      h2.add('k.list', { component: () => { throw new Error('throw-sink') }, options: { id: 'e3', order: 1 } })
+      const h2 = makeHost(); h2.declare('k.list', { kind: 'list', scope: 'root' })
+      h2.add('k.list', { component: () => { throw new Error('throw-sink') }, options: { id: 'e4', order: 1 } })
       mountRoot(h2, { 'k.list': { kind: 'list', scope: 'root' } }, renderSlot => renderSlot('k.list', {}))
-
-      expect(sent.filter(e => e.event === 'renderer.slot-error-boundary')).toHaveLength(2)
-    } finally {
-      spy.mockRestore()
-      vi.unstubAllGlobals()
-    }
+      expect(sent.filter(e => e.event === 'renderer.slot-error-boundary')).toHaveLength(3)
+    } finally { spy.mockRestore(); vi.unstubAllGlobals() }
   })
 })
 

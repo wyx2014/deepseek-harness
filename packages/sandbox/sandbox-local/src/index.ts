@@ -65,38 +65,13 @@ export interface Config {
   probeTimeoutMs?: number
 }
 
-interface ProbeDetail {
-  readonly ok: boolean
-  readonly status?: number | null
-  readonly signal?: NodeJS.Signals | null
-  readonly stderrSnippet?: string
-  readonly error?: Error
-}
-
-function summarizeProbeSpawn(probe: ReturnType<typeof spawnSync>): ProbeDetail {
-  const stderrText = typeof probe.stderr === 'string' ? probe.stderr.trim() : ''
-  const stderrSnippet = stderrText.length === 0
-    ? undefined
-    : stderrText.length > 512
-      ? `${stderrText.slice(0, 512)}...[truncated]`
-      : stderrText
-  return {
-    ok: probe.status === 0,
-    ...probe.status === null ? {} : { status: probe.status },
-    ...probe.signal === null ? {} : { signal: probe.signal },
-    ...stderrSnippet === undefined ? {} : { stderrSnippet },
-    ...probe.error === undefined ? {} : { error: probe.error },
-  }
-}
-
 /** Probe whether `bwrap` can create the profile; the provider caches the bounded result. */
-function defaultProbeBwrap(timeoutMs: number): ProbeDetail {
+function defaultProbeBwrap(timeoutMs: number): boolean {
   const probe = spawnSync('bwrap', [...bwrapProfileArgs({ mode: 'read-only', workspaceRoot: '/' }), '--', 'true'], {
     timeout: timeoutMs,
-    stdio: ['ignore', 'ignore', 'pipe'],
-    encoding: 'utf8',
+    stdio: 'ignore',
   })
-  return summarizeProbeSpawn(probe)
+  return probe.status === 0
 }
 
 /**
@@ -108,13 +83,12 @@ function defaultProbeBwrap(timeoutMs: number): ProbeDetail {
  * rungs' absent binaries. Apple marks the CLI deprecated but ships it on
  * every macOS; if it ever disappears, this probe is what fails closed.
  */
-function defaultProbeSeatbelt(seatbeltExec: string, timeoutMs: number): ProbeDetail {
+function defaultProbeSeatbelt(seatbeltExec: string, timeoutMs: number): boolean {
   const probe = spawnSync(seatbeltExec, [...seatbeltProfileArgs({ mode: 'read-only', workspaceRoot: '/' }), '--', 'true'], {
     timeout: timeoutMs,
-    stdio: ['ignore', 'ignore', 'pipe'],
-    encoding: 'utf8',
+    stdio: 'ignore',
   })
-  return summarizeProbeSpawn(probe)
+  return probe.status === 0
 }
 
 /**
@@ -124,19 +98,18 @@ function defaultProbeSeatbelt(seatbeltExec: string, timeoutMs: number): ProbeDet
  * sole candidate, so the product never probes; the probe exists for override
  * chains and mirrors the other rungs' shape.
  */
-function defaultProbeWindowsAcl(runnerInvocation: string[], timeoutMs: number): ProbeDetail {
+function defaultProbeWindowsAcl(runnerInvocation: string[], timeoutMs: number): boolean {
   const program = runnerInvocation[0]
-  if (program === undefined) return { ok: false }
+  if (program === undefined) return false
   const probe = spawnSync(program, [
     ...runnerInvocation.slice(1),
     '--workspace', tmpdir(), '--temp', tmpdir(), '--mode', 'read-only',
     '--', 'cmd', '/c', 'exit', '0',
   ], {
     timeout: timeoutMs,
-    stdio: ['ignore', 'ignore', 'pipe'],
-    encoding: 'utf8',
+    stdio: 'ignore',
   })
-  return summarizeProbeSpawn(probe)
+  return probe.status === 0
 }
 
 /** Test hook: inject probe verdicts / a fake launcher / a platform without real runners. */
@@ -535,25 +508,20 @@ export class LocalSandboxProvider extends SandboxProvider {
 
   /** Walk this platform's chain: sole candidate unprobed, several probed in order, none usable → unavailable. */
   private chainVerdict(): SelectedRunner | 'unavailable' {
-    const platform = this.internals.platform ?? process.platform
-    const chain = this.internals.chain ?? PLATFORM_CHAINS[platform] ?? []
+    const chain = this.internals.chain ?? PLATFORM_CHAINS[this.internals.platform ?? process.platform] ?? []
     const [first, ...rest] = chain
-    if (first === undefined) {
-      this.logSandboxDiagnostic('error', 'sandbox.unavailable', `No sandbox runner available for platform "${platform}"`, { platform, chain: [] })
-      return 'unavailable'
-    }
+    if (first === undefined) return 'unavailable'
     // A sole candidate needs no arbitration; its execution-time refusal still fails closed.
     if (rest.length === 0) return { runner: first, enforcement: STATIC_ENFORCEMENT[first] }
     for (const runner of chain) {
-      const enforcement = this.probeRunner(runner, platform)
+      const enforcement = this.probeRunner(runner)
       if (enforcement !== 'unusable') return { runner, enforcement }
     }
-    this.logSandboxDiagnostic('error', 'sandbox.unavailable', `All sandbox runners failed functional probes on "${platform}"`, { platform, chain: [...chain] })
     return 'unavailable'
   }
 
   /** One rung's functional probe (each at most once, via the chain walk). */
-  private probeRunner(runner: SelectedRunner['runner'], platform: string): SandboxEnforcement | 'unusable' {
+  private probeRunner(runner: SelectedRunner['runner']): SandboxEnforcement | 'unusable' {
     // bwrap's mount profile and Seatbelt's deny-file-write* profile govern
     // every promised file effect by construction, so their passing probes
     // are always full enforcement; the Landlock launcher's probe report
@@ -562,73 +530,24 @@ export class LocalSandboxProvider extends SandboxProvider {
     // AppContainer-ACL boundaries.
     switch (runner) {
       case 'bwrap': {
-        const result = this.internals.probeBwrap !== undefined
-          ? { ok: this.internals.probeBwrap() }
-          : defaultProbeBwrap(this.probeTimeoutMs)
-        if (result.ok) return 'full'
-        this.logProbeFailure(runner, platform, result)
-        return 'unusable'
+        const probe = this.internals.probeBwrap ?? (() => defaultProbeBwrap(this.probeTimeoutMs))
+        return probe() ? 'full' : 'unusable'
       }
       case 'landlock': {
         const probe = this.internals.probeLandlock ?? (launcher => defaultProbeLandlock(launcher, { timeoutMs: this.probeTimeoutMs }))
-        const verdict = probe(this.landlockLauncher())
-        if (verdict === 'unusable') this.logProbeFailure(runner, platform)
-        return verdict
+        return probe(this.landlockLauncher())
       }
       case 'seatbelt': {
-        const exec = this.seatbeltExec()
-        const result = this.internals.probeSeatbelt !== undefined
-          ? { ok: this.internals.probeSeatbelt(exec) }
-          : defaultProbeSeatbelt(exec, this.probeTimeoutMs)
-        if (result.ok) return 'full'
-        this.logProbeFailure(runner, platform, result)
-        return 'unusable'
+        const probe = this.internals.probeSeatbelt ?? (exec => defaultProbeSeatbelt(exec, this.probeTimeoutMs))
+        return probe(this.seatbeltExec()) ? 'full' : 'unusable'
       }
       case 'windows-acl': {
-        const result = this.internals.probeWindowsAcl !== undefined
-          ? { ok: this.internals.probeWindowsAcl() }
-          : defaultProbeWindowsAcl(this.windowsAclRunnerInvocation(), this.probeTimeoutMs)
-        if (result.ok) return 'partial'
-        this.logProbeFailure(runner, platform, result)
-        return 'unusable'
+        const probe = this.internals.probeWindowsAcl
+          ?? (() => defaultProbeWindowsAcl(this.windowsAclRunnerInvocation(), this.probeTimeoutMs))
+        return probe() ? 'partial' : 'unusable'
       }
       default: return assertNever(runner)
     }
-  }
-
-  private logProbeFailure(runner: SelectedRunner['runner'], platform: string, detail?: ProbeDetail): void {
-    const data: Record<string, unknown> = { runner, platform }
-    if (detail?.status !== undefined) data.status = detail.status
-    if (detail?.signal !== undefined) data.signal = detail.signal
-    if (detail?.stderrSnippet !== undefined) data.stderrSnippet = detail.stderrSnippet
-    this.logSandboxDiagnostic('warn', 'sandbox.probe.failed', `Sandbox runner "${runner}" failed probe`, data, detail?.error)
-  }
-
-  private logSandboxDiagnostic(
-    level: 'warn' | 'error',
-    event: string,
-    msg: string,
-    data: Record<string, unknown>,
-    error?: unknown,
-  ): void {
-    const diagnostics = this.ctx.get('diagnostics') as {
-      log(entry: {
-        readonly level: 'debug' | 'info' | 'warn' | 'error'
-        readonly module: string
-        readonly event?: string
-        readonly msg: string
-        readonly data?: Record<string, unknown>
-        readonly error?: unknown
-      }): void
-    } | undefined
-    diagnostics?.log({
-      level,
-      module: 'sandbox',
-      event,
-      msg,
-      data,
-      ...error === undefined ? {} : { error },
-    })
   }
 
   /** The Landlock launcher to probe and exec (test hook over the resolved one). */

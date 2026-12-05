@@ -1549,38 +1549,34 @@ export interface Config {
 
 ## `@deepseek-ai/dsh-host-diagnostics`
 
-- `source`: [`packages/host/diagnostics/src/index.ts:122`](../packages/host/diagnostics/src/index.ts)
+- `source`: [`packages/host/diagnostics/src/index.ts:41`](../packages/host/diagnostics/src/index.ts)
 
 ```ts config-catalog
 /** Configuration accepted by {@link DiagnosticsService}. */
 export interface DiagnosticsConfig {
-  /** Directory holding rolling Host and MCP JSONL logs. Defaults to `$DSH_HOME/logs/host`. */
+  /** Directory for Host rolling JSONL logs. */
   readonly logsDir?: string
-  /** Temporary directory holding exported `diag-<uuid>.zip` archives. Defaults to `$DSH_HOME/tmp/diagnostics`. */
+  /** Temporary directory for generated diagnostic ZIP archives. */
   readonly tmpDir?: string
-  /** Optional Electron Desktop logs directory (`DSH_DESKTOP_LOGS_DIR`). */
+  /** Optional Electron Desktop logs directory. */
   readonly desktopLogsDir?: string
-  /** Per-file byte ceiling before daily rotation (default 10 MiB). */
+  /** Single-file byte cap before rotating a daily JSONL file. */
   readonly maxFileBytes?: number
-  /** Aggregate byte ceiling across managed Host/MCP JSONL logs (default 200 MiB). */
+  /** Aggregate disk budget across managed Host JSONL files. */
   readonly maxTotalBytes?: number
-  /** Local log retention period in days (default 7). */
+  /** Days to retain managed JSONL and crash logs. */
   readonly retentionDays?: number
-  /** Per-string UTF-16 code-point cap before truncation (default 16384). */
+  /** Per-field UTF-16 code-point limit before truncation. */
   readonly maxEntryChars?: number
-  /** Cordis logger verbosity ceiling (`warn` covers ERROR/INFO/WARN; `debug` adds DEBUG). */
+  /** Cordis logger verbosity (`warn` captures ERROR/INFO/WARN; `debug` adds DEBUG). */
   readonly loggerLevel?: CordisExporterLevel
-  /** Whether to capture Host `process.stderr` lines into structured `warn` logs (default true). */
+  /** Capture Host `process.stderr` lines into rate-limited `info` records. */
   readonly captureStderr?: boolean
-  /** Default compressed byte cap for `profile: 'full'` bundles (default 50 MiB). */
+  /** Default compressed ZIP budget for diagnostic bundles (clamped to 10 MiB). */
   readonly maxCompressedBytes?: number
-  /** Default compressed byte cap for `profile: 'compact'` bundles (default 8 MiB). */
-  readonly compactMaxCompressedBytes?: number
-  /** Maximum number of crash logs collected per bundle (default 5). */
+  /** Maximum number of crash logs included per bundle. */
   readonly maxCrashFiles?: number
-  /** Maximum number of recent plugin-manager `pnpm.log` files collected per bundle (default 5). */
-  readonly maxPnpmLogFiles?: number
-  /** Age ceiling before stale temporary bundle archives are removed (ms, default 1 hour). */
+  /** Age ceiling in milliseconds before stale temporary bundles are pruned. */
   readonly tmpTtlMs?: number
 }
 

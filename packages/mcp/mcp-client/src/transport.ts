@@ -36,9 +36,8 @@ export function createTransport(config: Config): Transport {
         args: config.args,
         env: buildChildEnv(config.env),
         cwd: config.cwd,
-        // Pipe stderr so connection supervision drains, rate-limits, and redacts child output into MCP logs
-        // instead of inheriting raw untrusted output.
-        stderr: 'pipe',
+        // A server may print resolved environment credentials. Never inherit untrusted stderr into Host logs.
+        stderr: 'ignore',
       })
     case 'streamable-http':
       return new StreamableHTTPClientTransport(

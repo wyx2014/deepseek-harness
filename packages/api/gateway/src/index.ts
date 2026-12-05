@@ -254,12 +254,8 @@ export class TypertGatewayService extends Service implements TypertGateway {
           this.wireStream.failure,
           resolved.websocketHeartbeatIntervalMs,
           resolved.streamInboxBytes,
-          (event) => {
-            this.logNetworkDiagnostic(event.level, event.event, event.msg, event.data, event.error)
-          },
         )
         const releases = new Set<Promise<void>>()
-        const logNetwork = this.logNetworkDiagnostic.bind(this)
         webCtx.effect(function* () {
           yield async () => {
             await mux.close()
@@ -270,12 +266,6 @@ export class TypertGatewayService extends Service implements TypertGateway {
             handler: (req, socket, head) => {
               const admission = webCtx.connection.admitConnection(req)
               if ('rejection' in admission) {
-                logNetwork(
-                  'warn',
-                  'ws.upgrade.rejected',
-                  `Remote stream WebSocket upgrade rejected with HTTP ${String(admission.rejection)}`,
-                  { path: REMOTE_STREAM_MUX_PATH, httpStatus: admission.rejection },
-                )
                 rejectRemoteStreamUpgrade(socket, admission.rejection)
                 return
               }
@@ -283,7 +273,6 @@ export class TypertGatewayService extends Service implements TypertGateway {
                 // release removes the API Peer synchronously, before awaiting
                 // scope cleanup or any logical-stream iterator's return.
                 const done = admission.release().catch((error: unknown) => {
-                  logNetwork('error', 'ws.peer-release.failed', 'Remote stream peer release failed', undefined, error)
                   console.error('[api-gateway] Peer release failed:', error)
                 })
                 releases.add(done)
@@ -304,7 +293,6 @@ export class TypertGatewayService extends Service implements TypertGateway {
               } catch (error) {
                 release()
                 socket.destroy()
-                logNetwork('error', 'ws.upgrade.failed', 'Remote stream upgrade failed', { path: REMOTE_STREAM_MUX_PATH }, error)
                 console.error('[api-gateway] Remote stream upgrade failed:', error)
               }
             },
@@ -490,7 +478,6 @@ export class TypertGatewayService extends Service implements TypertGateway {
     peer: PeerScope,
   ): Promise<ConnectionRpcResult> {
     if (endpoint === REMOTE_EVENT_RESULT_ENDPOINT) {
-      const startedAt = Date.now()
       try {
         assertPeerLive(peer, endpoint)
         requireInteractions(peer, endpoint)
@@ -512,7 +499,6 @@ export class TypertGatewayService extends Service implements TypertGateway {
         this.receiveRemoteEventResult(client, result)
         return { ok: true, value: undefined }
       } catch (error) {
-        this.logRpcFailure(endpoint, startedAt, error)
         return rpcFailure(error)
       }
     }
@@ -771,7 +757,6 @@ export class TypertGatewayService extends Service implements TypertGateway {
     signal: AbortSignal,
     peer: PeerScope,
   ): Promise<ConnectionRpcResult> {
-    const startedAt = Date.now()
     try {
       const prepared = await this.prepareInvocation(
         remoteRequest(endpoint, payload, signal, peer),
@@ -783,45 +768,8 @@ export class TypertGatewayService extends Service implements TypertGateway {
       // representation of absence that both args and results already use.
       return encodeRpcResult(value, prepared.descriptor.result)
     } catch (error) {
-      this.logRpcFailure(endpoint, startedAt, error)
       return rpcFailure(error)
     }
-  }
-
-  private logRpcFailure(endpoint: string, startedAt: number, error: unknown): void {
-    const remote = remoteErrorOf(error)
-    const code = remote?.code ?? 'internal'
-    const level: 'warn' | 'error' = code === 'gateway/cancelled' ? 'warn' : 'error'
-    this.logNetworkDiagnostic(
-      level,
-      'rpc.failed',
-      `RPC "${endpoint}" failed (${code})`,
-      { endpoint, errorCode: code },
-      error,
-      Math.max(0, Date.now() - startedAt),
-    )
-  }
-
-  private logNetworkDiagnostic(
-    level: 'warn' | 'error',
-    event: string,
-    msg: string,
-    data?: Record<string, unknown>,
-    error?: unknown,
-    durationMs?: number,
-  ): void {
-    const diagnostics = this.ctx.get('diagnostics') as {
-      log(entry: {
-        readonly level: 'debug' | 'info' | 'warn' | 'error'
-        readonly module: string
-        readonly event?: string | undefined
-        readonly msg: string
-        readonly durationMs?: number | undefined
-        readonly data?: Record<string, unknown> | undefined
-        readonly error?: unknown
-      }): void
-    } | undefined
-    diagnostics?.log({ level, module: 'network', event, msg, durationMs, data, error })
   }
 
   /** `control` fails the logical stream when an uplink item is rejected; unary calls hand over an inert one. */

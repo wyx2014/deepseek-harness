@@ -278,49 +278,6 @@ export function proxyEnvironmentForChild(): Readonly<Record<string, string | und
   return overlay
 }
 
-/** Credential-free summary of the active process proxy policy for diagnostics. */
-export interface ProxySummary {
-  readonly source: 'env' | 'none'
-  readonly httpProxy?: string
-  readonly httpsProxy?: string
-  readonly noProxy?: string
-  readonly extraCaCerts: boolean
-}
-
-function redactProxyUrl(raw: string | undefined): string | undefined {
-  if (raw === undefined) return undefined
-  const parsed = new URL(raw)
-  return `${parsed.protocol}//${parsed.host}`
-}
-
-function summarizePolicy(policy: ProxyPolicy | undefined, env?: EnvLookup): ProxySummary {
-  const extraCaValue = env?.get('NODE_EXTRA_CA_CERTS')?.value ?? process.env.NODE_EXTRA_CA_CERTS
-  const extraCaCerts = typeof extraCaValue === 'string' && extraCaValue.trim().length > 0
-  if (policy === undefined || policy.source === 'none') {
-    return {
-      source: 'none',
-      extraCaCerts,
-    }
-  }
-  const httpProxy = redactProxyUrl(policy.httpProxy)
-  const httpsProxy = redactProxyUrl(policy.httpsProxy)
-  return {
-    source: 'env',
-    ...httpProxy === undefined ? {} : { httpProxy },
-    ...httpsProxy === undefined ? {} : { httpsProxy },
-    noProxy: policy.noProxy,
-    extraCaCerts,
-  }
-}
-
-/**
- * Describe the currently installed proxy policy without exposing credentials.
- * @returns Redacted active proxy hosts, bypass rules, and `NODE_EXTRA_CA_CERTS` presence.
- */
-export function activeProxySummary(): ProxySummary {
-  return summarizePolicy(active)
-}
-
 /**
  * Resolve this process's proxy policy from `env` and install it.
  *
@@ -334,19 +291,15 @@ export function activeProxySummary(): ProxySummary {
  *
  * @param env - the launch environment, whose own layering already prefers real variables over `.env` files.
  * @param report - receives one message per rejected value, in the order the values were considered.
- * @param onPolicy - optional observer receiving the credential-free effective proxy policy summary.
  * @returns a disposer restoring the previous dispatcher, policy, and environment.
  */
 export async function installProxyFromEnvironment(
   env: EnvLookup,
   report: (message: string) => void,
-  onPolicy?: (summary: ProxySummary) => void,
 ): Promise<() => Promise<void>> {
   const { policy, diagnostics } = resolveProxyPolicy(env)
   for (const diagnostic of diagnostics) report(diagnostic.message)
-  const dispose = await installGlobalProxy(policy)
-  onPolicy?.(summarizePolicy(policy, env))
-  return dispose
+  return await installGlobalProxy(policy)
 }
 
 /**

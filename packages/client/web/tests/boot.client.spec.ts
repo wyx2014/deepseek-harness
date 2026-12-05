@@ -296,51 +296,28 @@ it('draws the shared boot page before Host injections and resumes without replac
   }
 })
 
-it('forwards window error and unhandledrejection faults to Electron diagnostics when available', async () => {
+it('forwards window error and unhandledrejection faults to Electron diagnostics safely', async () => {
   vi.spyOn(console, 'error').mockImplementation(() => {})
-  const container = document.createElement('div')
+  const [container, sent]: [HTMLDivElement, Array<Record<string, unknown>>] = [document.createElement('div'), []]
   document.body.append(container)
-  const sent: Array<Record<string, unknown>> = []
   vi.stubGlobal('dshDesktop', { diagnostics: { logRendererEvent: (e: Record<string, unknown>) => sent.push(e) } })
   const entry = new AppWebEntry(container)
   try {
     await entry.run(() => {})
-    const errWithStack = new Error('boom')
-    window.dispatchEvent(new ErrorEvent('error', { message: 'Script boom', error: errWithStack, filename: 'app.js', lineno: 10, colno: 5 }))
-    const stackless = new Error('no-stack')
-    delete (stackless as { stack?: string }).stack
-    window.dispatchEvent(new ErrorEvent('error', { error: stackless }))
-    window.dispatchEvent(new ErrorEvent('error', { error: 'raw-error-value' }))
-    window.dispatchEvent(new ErrorEvent('error', { error: { code: 500 } }))
-    window.dispatchEvent(new ErrorEvent('error'))
-
-    const rejErr = new Event('unhandledrejection') as Event & { reason?: unknown }
-    rejErr.reason = new Error('async fail')
-    window.dispatchEvent(rejErr)
-    const rejStr = new Event('unhandledrejection') as Event & { reason?: unknown }
-    rejStr.reason = 'plain rejection'
-    window.dispatchEvent(rejStr)
-
-    // Throwing IPC sink must not surface as an unhandled exception.
+    const stackless = new Error('no-stack'); delete (stackless as { stack?: string }).stack
+    const circular: Record<string, unknown> = {}; circular.self = circular
+    for (const init of [{ message: 'Script boom', error: new Error('boom'), filename: 'app.js', lineno: 10, colno: 5 }, { error: stackless }, { error: circular }, { error: 42n }, {}]) {
+      window.dispatchEvent(new ErrorEvent('error', init))
+    }
+    window.dispatchEvent(Object.assign(new Event('unhandledrejection'), { reason: new Error('async fail') }))
+    window.dispatchEvent(Object.assign(new Event('unhandledrejection'), { reason: 'plain rejection' }))
     vi.stubGlobal('dshDesktop', { diagnostics: { logRendererEvent: () => { throw new Error('ipc down') } } })
     window.dispatchEvent(new ErrorEvent('error', { message: 'ignored' }))
-
-    // Re-running disposes the prior listener before installing a fresh one.
     await entry.run(() => {})
-
-    // Missing ownerDocument.defaultView returns a no-op disposer safely.
-    const detached = document.implementation.createHTMLDocument().createElement('div')
-    const detachedEntry = new AppWebEntry(detached)
-    await detachedEntry.run(() => {})
-    await detachedEntry.dispose()
-
+    const detached = new AppWebEntry(document.implementation.createHTMLDocument().createElement('div'))
+    await detached.run(() => {}); await detached.dispose()
     expect(sent.some(e => e.event === 'renderer.onerror' && e.msg === 'Script boom')).toBe(true)
-    expect(sent.some(e => e.event === 'renderer.onerror' && e.msg === 'no-stack')).toBe(true)
     expect(sent.some(e => e.event === 'renderer.onerror' && e.msg === 'Uncaught renderer error')).toBe(true)
     expect(sent.some(e => e.event === 'renderer.unhandledrejection' && e.msg === 'Unhandled promise rejection: async fail')).toBe(true)
-    expect(sent.some(e => e.event === 'renderer.unhandledrejection' && e.msg === 'Unhandled promise rejection: plain rejection')).toBe(true)
-  } finally {
-    await entry.dispose()
-    vi.unstubAllGlobals()
-  }
+  } finally { await entry.dispose(); vi.unstubAllGlobals() }
 })

@@ -403,21 +403,23 @@ function sessionGenerationKeyOf(binding: ScopedStandardSourceBinding): number {
  * the outlet then owns the crash face).
  */
 function reportBoundaryCrash(kind: 'slot' | 'factory', key: string, error: unknown): void {
-  const send = (globalThis as {
-    readonly dshDesktop?: { readonly diagnostics?: { readonly logRendererEvent?: (payload: Record<string, unknown>) => void } }
-  }).dshDesktop?.diagnostics?.logRendererEvent
+  const desktop = (globalThis as {
+    readonly dshDesktop?: { readonly diagnostics?: { readonly logRendererEvent?: (p: Record<string, unknown>) => void } }
+  }).dshDesktop
+  const send = desktop?.diagnostics?.logRendererEvent
   if (typeof send !== 'function') return
-  const errPayload = error instanceof Error
-    ? { name: error.name, message: error.message, stack: error.stack }
-    : { message: String(error) }
-  const payload = kind === 'slot'
-    ? { level: 'error', module: 'ui', event: 'renderer.slot-error-boundary', msg: `Slot entry crashed in '${key}'`, data: { slotKey: key }, error: errPayload }
-    : { level: 'error', module: 'ui', event: 'renderer.factory-error-boundary', msg: `Slot factory occurrence crashed in '${key}'`, data: { factoryName: key }, error: errPayload }
   try {
-    send(payload)
-  } catch (_ipcSendFailed) {
-    // Diagnostic forwarding must never mask React boundary recovery.
-  }
+    let errPayload: Record<string, unknown>
+    if (error instanceof Error) errPayload = { name: error.name, message: error.message, stack: error.stack }
+    else {
+      let serialized = '[unserializable]'
+      try { serialized = typeof error === 'string' ? error : JSON.stringify(error) } catch (_c) { /* fallback */ }
+      errPayload = { message: serialized }
+    }
+    send(kind === 'slot'
+      ? { level: 'error', module: 'ui', event: 'renderer.slot-error-boundary', msg: `Slot entry crashed in '${key}'`, data: { slotKey: key }, error: errPayload }
+      : { level: 'error', module: 'ui', event: 'renderer.factory-error-boundary', msg: `Slot factory occurrence crashed in '${key}'`, data: { factoryName: key }, error: errPayload })
+  } catch (_ipcSendFailed) { /* Diagnostic forwarding must never mask React boundary recovery. */ }
 }
 
 class SlotErrorBoundary extends Component<

@@ -1,5 +1,7 @@
 /** Model catalog and request-local dependencies for DeepSeek Messages. */
-import type { LlmModelInfo, ModelModality, SystemPromptUpdate, ToolUpdate, ResolvedRetryPolicy, ImageAttachmentAccess } from '@deepseek-ai/dsh-llm'
+import type {
+  LlmDiagnosticEvent, LlmModelInfo, ModelModality, SystemPromptUpdate, ToolUpdate, ResolvedRetryPolicy, ImageAttachmentAccess,
+} from '@deepseek-ai/dsh-llm'
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { AnonymousUserId } from '@deepseek-ai/dsh-anonymous-user-id'
 import type { DeepSeekLlmApiExtensionRequest, PreparedDeepSeekLlmApiExtensions } from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
@@ -89,18 +91,6 @@ export interface DeepSeekRequestAuth {
   onRequestError?: (error: unknown) => Promise<unknown>
 }
 
-/** Structured diagnostic record emitted at DeepSeek Messages request and stream boundaries. */
-export interface DeepSeekDiagnosticEvent {
-  readonly level: 'info' | 'warn' | 'error'
-  readonly event: string
-  readonly msg: string
-  readonly sessionId?: string
-  readonly requestId?: string
-  readonly durationMs?: number
-  readonly data?: Record<string, unknown>
-  readonly error?: unknown
-}
-
 /** Constructor options for {@link DeepSeekAdapter}: the operation-local resolution hooks the plugin owns. */
 export interface DeepSeekAdapterOptions<Connection extends DeepSeekConnectionOptions = DeepSeekConnectionOptions> {
   /** Report unusable native Messages replay metadata without exposing content or signatures. */
@@ -110,7 +100,7 @@ export interface DeepSeekAdapterOptions<Connection extends DeepSeekConnectionOpt
   /** Report an extension acceptance failure after HTTP 2xx; the request continues. */
   onExtensionsUnaccepted?: (detail: { provider: string; model: string; error: unknown }) => void
   /** Observe structured request and stream diagnostics when a diagnostics collector is active. */
-  onDiagnostic?: (event: DeepSeekDiagnosticEvent) => void
+  onDiagnostic?: (event: LlmDiagnosticEvent) => void
   /** Provider label for selectors; omission uses the protocol family name. */
   providerName?: string
   /** Provider-owned catalog availability; omission exposes no discovery entries. */

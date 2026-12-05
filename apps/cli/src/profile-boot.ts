@@ -33,7 +33,7 @@ import {
   type RuntimeResolution,
 } from '@deepseek-ai/dsh-app-boot'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
-import { installProxyFromEnvironment, type ProxySummary } from '@deepseek-ai/dsh-http-proxy'
+import { installProxyFromEnvironment } from '@deepseek-ai/dsh-http-proxy'
 import { DSH_LAUNCH_ENVIRONMENT_KEY, type LaunchEnvironmentSnapshot } from '@deepseek-ai/dsh-launch-environment'
 import { provideCmdline, type AppReady } from '@deepseek-ai/dsh-cmdline'
 import { createProcessShutdown, type ProcessShutdown } from './process-shutdown.ts'
@@ -275,15 +275,9 @@ export async function runProfile(options: RunProfileOptions): Promise<{ ctx: Con
   // proxy environment on its own, so every profile would otherwise connect directly. Resolving from
   // the launcher's snapshot — not `process.env` — is what lets a proxy declared in a `.env` layer
   // work, which the NODE_USE_ENV_PROXY flag cannot do because Node samples the environment at start.
-  const proxyWarnings: string[] = []
-  let proxySummary: ProxySummary | undefined
   const disposeProxy = await installProxyFromEnvironment(
     options.environment,
-    (message) => {
-      proxyWarnings.push(message)
-      process.stderr.write(`${NAME}: ${message}\n`)
-    },
-    (summary) => { proxySummary = summary },
+    (message) => { process.stderr.write(`${NAME}: ${message}\n`) },
   )
 
   const app: { current?: Context } = {}
@@ -345,19 +339,6 @@ export async function runProfile(options: RunProfileOptions): Promise<{ ctx: Con
         ready: appReady.service,
       })
       await options.prepare?.(hostCtx)
-      if (proxySummary !== undefined) {
-        hostCtx.logger('http-proxy').info(
-          'effective proxy policy: source=%s httpProxy=%s httpsProxy=%s noProxy=%s extraCaCerts=%s',
-          proxySummary.source,
-          proxySummary.httpProxy ?? 'none',
-          proxySummary.httpsProxy ?? 'none',
-          proxySummary.noProxy ?? 'none',
-          String(proxySummary.extraCaCerts),
-        )
-      }
-      for (const warning of proxyWarnings) {
-        hostCtx.logger('http-proxy').warn('%s', warning)
-      }
     })
     app.current = ctx
     if (!signalShutdown.signal.aborted

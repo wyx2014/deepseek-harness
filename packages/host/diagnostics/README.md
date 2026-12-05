@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Provide local structured JSONL diagnostics (`host-YYYY-MM-DD.jsonl` and `mcp-YYYY-MM-DD.jsonl`), precision secret redaction (`redactionVersion: 2`), Cordis logger bridging across `ERROR`, `INFO`, and `WARN`, and user-initiated schema v2 diagnostic ZIP bundle collection behind `ctx.diagnostics` and `POST /api/diagnostics.bundle`. Nothing is uploaded or reported automatically; bundles are generated only on explicit user or caller request.
+Provide local structured JSONL diagnostics (`host-YYYY-MM-DD.jsonl`), precision secret redaction (`redactionVersion: 2`), Cordis logger bridging across `ERROR`, `INFO`, and `WARN`, and user-initiated single-tier 10 MiB schema v2 diagnostic ZIP bundle collection behind `ctx.diagnostics` and `POST /api/diagnostics.bundle`. Nothing is uploaded or reported automatically; bundles are generated only on explicit user or caller request.
 
 ## Table of Contents
 
@@ -36,24 +36,7 @@ Mount `@deepseek-ai/dsh-host-diagnostics` in a Host Cordis composition. The Web 
     desktopLogsDir: !!js process.env.DSH_DESKTOP_LOGS_DIR
 ```
 
-| Field | Default | Meaning |
-|---|---|---|
-| `logsDir` | `$DSH_HOME/logs/host` | Directory for Host and MCP rolling JSONL logs |
-| `tmpDir` | `$DSH_HOME/tmp/diagnostics` | Temporary directory for generated `diag-<uuid>.zip` bundles |
-| `desktopLogsDir` | `DSH_DESKTOP_LOGS_DIR` | Optional Electron Desktop logs directory containing `main-*.jsonl`, `renderer-*.jsonl`, `runtime-env.json`, and `crash-*.log` |
-| `maxFileBytes` | `10485760` | Single-file byte cap before daily rotation to `.1` / `.2` |
-| `maxTotalBytes` | `209715200` | Aggregate byte cap across managed rolling logs in `logsDir` |
-| `retentionDays` | `7` | Retention window in days before oldest managed log files are deleted |
-| `maxEntryChars` | `16384` | Per-string UTF-16 code-point limit before truncation |
-| `loggerLevel` | `warn` | Cordis logger verbosity (`warn` captures `ERROR`/`INFO`/`WARN`; `debug` adds `DEBUG`) |
-| `captureStderr` | `true` | Capture Host `process.stderr` lines into redacted structured `warn` records |
-| `maxCompressedBytes` | `52428800` | Default compressed ZIP byte cap for `profile: 'full'` bundles (50 MiB) |
-| `compactMaxCompressedBytes` | `8388608` | Default compressed ZIP byte cap for `profile: 'compact'` bundles (8 MiB) |
-| `maxCrashFiles` | `5` | Maximum number of crash logs included per bundle |
-| `maxPnpmLogFiles` | `5` | Maximum number of recent failed plugin-manager `pnpm.log` files included per bundle |
-| `tmpTtlMs` | `3600000` | Age ceiling before stale temporary bundle archives are removed |
-
-Plugins inject or read `ctx.get('diagnostics')` to emit structured entries (`log`), redact text (`maskSecrets`), contribute fields to `environment.json` (`registerEnvironmentContributor`), add external log sources (`registerLogSource`), or assemble a ZIP archive (`collectBundle`). When `connection` is mounted, the plugin registers the authenticated owner-only route `POST /api/diagnostics.bundle`, which streams the ZIP archive with `Cache-Control: no-store` and deletes the temporary file once streaming finishes or aborts.
+See the [configuration catalog](../../../docs/config-catalog.md) for all retention, verbosity, `captureStderr`, and 10 MiB bundle-cap fields. Plugins inject or read `ctx.get('diagnostics')` to emit structured entries (`log`), redact text (`maskSecrets`), contribute fields to `environment.json` (`registerEnvironmentContributor`), add external log sources (`registerLogSource`), or assemble a ZIP archive (`collectBundle`). When `connection` is mounted, the plugin registers the authenticated owner-only route `POST /api/diagnostics.bundle`, which streams the ZIP archive with `Cache-Control: no-store` and deletes the temporary file once streaming finishes or aborts.
 
 -----
 
@@ -63,7 +46,7 @@ Plugins inject or read `ctx.get('diagnostics')` to emit structured entries (`log
 <details>
 <summary>Implementation internals — click to expand</summary>
 
-`RollingJsonlWriter` writes redacted UTF-8 JSONL lines with `0o600` permissions, rotates daily files when `maxFileBytes` is exceeded, and prunes files exceeding `retentionDays` or `maxTotalBytes`. `attachCordisFileExporter` installs an explicit Cordis exporter with `levels: { default: LoggerLevel.WARN }` (or `LoggerLevel.DEBUG`) so Cordis `WARN(2)` records are not dropped by the default `INFO(1)` threshold, and replays pre-startup buffers deduplicated by sequence number. `collectDiagnosticBundle` enforces strict `P0 > P1 > P2` priority budgets so `info`/`debug` volume never evicts `error`/`warn` entries, crash files, `environment.json`, or `manifest.json`, and excludes binary session media files when exporting a session.
+`RollingJsonlWriter` writes redacted UTF-8 JSONL lines with `0o600` permissions, rotates daily files when `maxFileBytes` is exceeded, prunes files exceeding `retentionDays` or `maxTotalBytes`, and supports live `reconfigure()` when `DiagnosticsService` adopts an early host logger. `attachCordisFileExporter` installs an explicit Cordis exporter with `levels: { default: LoggerLevel.WARN }` (or `LoggerLevel.DEBUG`) so Cordis `WARN(2)` records are not dropped by the default `INFO(1)` threshold, and replays pre-startup buffers deduplicated by sequence number. `collectDiagnosticBundle` pre-filters files by `mtime` and `windowHours`, structurally redacts session JSONL objects without corrupting JSON escapes, trims oldest log lines uniformly across all severities with `omittedTimeRange` tracking to satisfy the single-tier 10 MiB cap in a single streaming compression pass, deduplicates concurrent requests via ref-counted single-flight, and excludes binary session media files.
 
 </details>
 

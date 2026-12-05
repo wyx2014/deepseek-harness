@@ -1,5 +1,5 @@
 /** Main-owned update confirmations; closing or replacing a dialog never grants installation permission. */
-import { ipcMain, type BrowserWindow, type IpcMainInvokeEvent, type MessageBoxOptions, type MessageBoxReturnValue, type WebContents } from 'electron'
+import { ipcMain, type BrowserWindow, type IpcMainInvokeEvent, type MessageBoxOptions, type MessageBoxReturnValue } from 'electron'
 import type { DesktopLocale } from './locale.ts'
 import type { DesktopUpdateOverlays } from './update-overlay.ts'
 
@@ -57,8 +57,7 @@ export class DesktopUpdateDialog {
    * @param overlays - Application-owned overlay creation and input tracking.
    */
   constructor(private readonly preload: string, private readonly locale: DesktopLocale | (() => DesktopLocale),
-    private readonly overlays: Pick<DesktopUpdateOverlays, 'create'>,
-    private readonly onWebContents?: (contents: WebContents, label: string) => void) {
+    private readonly overlays: Pick<DesktopUpdateOverlays, 'create'>) {
     ipcMain.handle(UPDATE_DIALOG_IPC.status, (event) => { this.owned(event); return this.active?.view ?? null })
     ipcMain.handle(UPDATE_DIALOG_IPC.respond, (event, revision: unknown, index: unknown) => {
       this.owned(event)
@@ -111,7 +110,6 @@ export class DesktopUpdateDialog {
       options.signal?.addEventListener('abort', abort, { once: true })
       if (existing !== undefined) { window.webContents.send(UPDATE_DIALOG_IPC.changed, view); return }
       const failed = (): void => { if (this.window === window) { this.cancel(); this.close() } }
-      this.onWebContents?.(window.webContents, 'update-dialog')
       window.once('closed', failed)
       window.webContents.on('will-navigate', (event, url) => { if (url !== page) event.preventDefault() })
       window.webContents.once('render-process-gone', failed)

@@ -15,11 +15,9 @@
  */
 
 export {
-  activeProxySummary,
   clearedProxyEnv,
   installProxyFromEnvironment,
   proxyEnvironmentForChild,
   proxyRouteFor,
   type ProxyRoute,
-  type ProxySummary,
 } from './install.ts'

@@ -1474,28 +1474,6 @@ describe('TypertGatewayService', () => {
     }
     expect(routes).toHaveLength(0)
   })
-
-  it('forwards structured rpc.failed diagnostics when diagnostics service is mounted', async () => {
-    const ctx = new Context()
-    const logs: Array<Record<string, unknown>> = []
-    ctx.provide('diagnostics')
-    ctx.set('diagnostics', { log: (entry: Record<string, unknown>) => logs.push(entry) })
-    await ctx.plugin(FakeConnectionService)
-    await ctx.plugin(TypertRegistry)
-    await ctx.plugin(RemoteAccessService)
-    await ctx.plugin(TypertGatewayService)
-    const conn = rawConnection(ctx)
-    const result = await conn.handler!('goals/nonexistent', { args: {} }, new AbortController().signal)
-    expect(result.ok).toBe(false)
-    expect(logs).toHaveLength(1)
-    expect(logs[0]).toMatchObject({
-      level: 'error',
-      module: 'network',
-      event: 'rpc.failed',
-    })
-    expect(logs[0]?.data).toMatchObject({ endpoint: 'goals/nonexistent' })
-    await ctx.fiber.dispose()
-  })
 })
 
 async function setup(): Promise<{

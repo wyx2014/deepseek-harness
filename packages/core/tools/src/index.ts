@@ -1593,34 +1593,26 @@ export class ToolRuntime extends Service {
         ? toolAbortedResult(result)
         : result
     } catch (error: unknown) {
-      const diagnostics = this.ctx.get('diagnostics') as {
-        log(entry: {
-          readonly level: 'debug' | 'info' | 'warn' | 'error'
-          readonly module: string
-          readonly event?: string
-          readonly msg: string
-          readonly sessionId?: string
-          readonly durationMs?: number
-          readonly data?: Record<string, unknown>
-          readonly error?: unknown
-        }): void
-      } | undefined
-      const info = errorInfo(error)
-      diagnostics?.log({
-        level: 'error',
-        module: 'tool',
-        event: 'tool.execution.failed',
-        msg: `Tool "${exec.name}" failed: ${errorMessage(error)}`,
-        ...exec.agent === undefined ? {} : { sessionId: String(exec.agent.id) },
-        durationMs: Math.max(0, Date.now() - startedAt),
-        data: {
-          toolName: exec.name,
-          callId: String(exec.callId),
-          rootCallId: String(exec.rootCallId),
-          ...info === undefined ? {} : { errorCode: info.code },
-        },
-        error,
-      })
+      const diagnostics = this.ctx.get('diagnostics') as { log(entry: Record<string, unknown>): void } | undefined
+      if (diagnostics !== undefined) {
+        const info = errorInfo(error)
+        let aborted = isAborted(signal)
+        if (!aborted) {
+          try { aborted = error instanceof Error && error.name === 'AbortError' } catch (_hostileError) { /* hostile proxy */ }
+        }
+        diagnostics.log({
+          level: aborted ? 'warn' : 'error', module: 'tool',
+          event: aborted ? 'tool.execution.aborted' : 'tool.execution.failed',
+          msg: aborted ? `Tool "${exec.name}" aborted` : `Tool "${exec.name}" failed${info === undefined ? '' : ` (${info.code})`}`,
+          ...exec.agent === undefined ? {} : { sessionId: String(exec.agent.id) },
+          durationMs: Math.max(0, Date.now() - startedAt),
+          data: {
+            toolName: exec.name, callId: String(exec.callId), rootCallId: String(exec.rootCallId),
+            ...info === undefined ? {} : { errorCode: info.code },
+          },
+          error,
+        })
+      }
       return toolErrorResult(error)
     } finally {
       fused.dispose()

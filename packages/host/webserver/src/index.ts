@@ -441,33 +441,6 @@ export class WebServer extends Service {
     // client dropping mid-body). Per-request failures log and answer 400 —
     // never a process exit.
     const listener = (req: IncomingMessage, res: ServerResponse): void => {
-      const startedAt = Date.now()
-      res.once('finish', () => {
-        if (res.statusCode < 500) return
-        const diagnostics = this.ctx.get('diagnostics') as {
-          log(entry: {
-            readonly level: 'debug' | 'info' | 'warn' | 'error'
-            readonly module: string
-            readonly event?: string
-            readonly msg: string
-            readonly durationMs?: number
-            readonly data?: Record<string, unknown>
-          }): void
-        } | undefined
-        if (diagnostics === undefined) return
-        /* v8 ignore next -- node:http always sets url and method on server requests. */
-        const path = new URL(req.url ?? '/', 'http://x').pathname
-        /* v8 ignore next -- node:http always sets method on server requests. */
-        const method = req.method ?? 'GET'
-        diagnostics.log({
-          level: 'error',
-          module: 'network',
-          event: 'http.request.failed',
-          msg: `HTTP ${method} ${path} responded with ${String(res.statusCode)}`,
-          durationMs: Math.max(0, Date.now() - startedAt),
-          data: { method, path, httpStatus: res.statusCode },
-        })
-      })
       const next = (): void => {
         void handle(req, res).catch((err: unknown) => {
           this.ctx.logger.warn(err instanceof Error ? err : new Error(String(err)))

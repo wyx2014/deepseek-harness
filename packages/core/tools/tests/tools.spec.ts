@@ -2893,50 +2893,23 @@ describe('defineTool presentation (presentCall / presentResult)', () => {
     expect(tool.presentResult?.({ wrong: 1 }, { content: [], isError: false })).toBeUndefined()
   })
 
-  it('logs structured tool.execution.failed diagnostics preserving error stack and sessionId', async () => {
+  it('logs tool.execution.failed and tool.execution.aborted diagnostics with sessionId and errorCode', async () => {
     const ctx = await setup()
     const logs: Array<Record<string, unknown>> = []
-    ctx.provide('diagnostics')
-    ctx.set('diagnostics', { log: (entry: Record<string, unknown>) => logs.push(entry) })
-    ctx.tools.register({
-      ...echoTool,
-      name: 'boom',
-      async execute() {
-        throw new Error('plain boom')
-      },
-    })
-    const plain = await ctx.tools.execute({
-      signal: testToolSignal,
-      callId: ToolCallId('c-boom'),
-      name: 'boom',
-      arguments: {},
-    })
-    expect(plain.isError).toBe(true)
-
-    const fakeAgent = { id: SessionId('sess-tool-1') } as Agent
-    const missing = await ctx.tools.execute({
-      signal: testToolSignal,
-      callId: ToolCallId('c-missing'),
-      name: 'does-not-exist',
-      arguments: {},
-      agent: fakeAgent,
-    })
-    expect(missing.isError).toBe(true)
-
-    expect(logs).toHaveLength(2)
-    expect(logs[0]).toMatchObject({
-      level: 'error',
-      module: 'tool',
-      event: 'tool.execution.failed',
-    })
-    expect(logs[0]?.data).toMatchObject({ toolName: 'boom', callId: 'c-boom' })
-    expect(logs[1]).toMatchObject({
-      level: 'error',
-      module: 'tool',
-      event: 'tool.execution.failed',
-      sessionId: 'sess-tool-1',
-    })
-    expect(logs[1]?.data).toMatchObject({ toolName: 'does-not-exist', errorCode: 'UNKNOWN_TOOL' })
+    ctx.provide('diagnostics'); ctx.set('diagnostics', { log: (e: Record<string, unknown>) => logs.push(e) })
+    ctx.tools.register({ ...echoTool, name: 'boom', async execute() { throw new Error('plain boom') } })
+    const abortErr = Object.assign(new Error('cancelled'), { name: 'AbortError' })
+    ctx.tools.register({ ...echoTool, name: 'cancelled', async execute() { throw abortErr } })
+    expect((await ctx.tools.execute({ signal: testToolSignal, callId: ToolCallId('c-boom'), name: 'boom', arguments: {} })).isError).toBe(true)
+    expect((await ctx.tools.execute({ signal: testToolSignal, callId: ToolCallId('c-miss'), name: 'missing', arguments: {}, agent: { id: SessionId('sess-1') } as Agent })).isError).toBe(true)
+    const ac = new AbortController()
+    ctx.tools.register({ ...echoTool, name: 'mid-abort', async execute() { ac.abort(); throw new Error('stop') } })
+    await ctx.tools.execute({ signal: testToolSignal, callId: ToolCallId('c-ab'), name: 'cancelled', arguments: {} })
+    await ctx.tools.execute({ signal: ac.signal, callId: ToolCallId('c-ab2'), name: 'mid-abort', arguments: {} })
+    expect(logs[0]).toMatchObject({ level: 'error', module: 'tool', event: 'tool.execution.failed', msg: 'Tool "boom" failed', data: { toolName: 'boom', callId: 'c-boom' } })
+    expect(logs[1]).toMatchObject({ level: 'error', module: 'tool', event: 'tool.execution.failed', msg: 'Tool "missing" failed (UNKNOWN_TOOL)', sessionId: 'sess-1' })
+    expect(logs[2]).toMatchObject({ level: 'warn', module: 'tool', event: 'tool.execution.aborted', msg: 'Tool "cancelled" aborted' })
+    expect(logs[3]).toMatchObject({ level: 'warn', module: 'tool', event: 'tool.execution.aborted', msg: 'Tool "mid-abort" aborted' })
     await ctx.fiber.dispose()
   })
 })

@@ -1,6 +1,6 @@
 /** Shell-owned modal policy UI; only explicit actions authorize downloads or browser navigation. */
 
-import { app, BrowserWindow, clipboard, ipcMain, shell, type IpcMainInvokeEvent, type WebContents } from 'electron'
+import { app, BrowserWindow, clipboard, ipcMain, shell, type IpcMainInvokeEvent } from 'electron'
 import type { DesktopLocale } from './locale.ts'
 import { assertDesktopSender, type DesktopUpdateState } from './ipc.ts'
 import { desktopPolicyPage, type DesktopPolicyState } from './mandatory-update-policy.ts'
@@ -42,7 +42,6 @@ export interface MandatoryUpdateWindowOptions {
   readonly refresh: () => Promise<void>
   readonly download: (version: string) => Promise<DesktopUpdateState>
   readonly install: (version: string) => Promise<DesktopUpdateState>
-  readonly onWebContents?: (contents: WebContents, label: string) => void
 }
 
 // main.ts's protocol.handle shell route serves this document and its renderer assets; the modal requires that route.
@@ -194,7 +193,6 @@ export class DesktopMandatoryUpdateWindow {
       if (parent === undefined) return
       const window = this.options.overlays.create(parent, this.options.preload, this.options.locale.messages.mandatoryTitle, false)
       this.window = window
-      this.options.onWebContents?.(window.webContents, 'mandatory-update-window')
       window.setMenu(null)
       window.on('close', (event) => { if (!this.disposed && this.options.policy().blocking) { event.preventDefault(); app.quit() } })
       window.on('closed', () => { if (this.window === window) this.window = undefined })

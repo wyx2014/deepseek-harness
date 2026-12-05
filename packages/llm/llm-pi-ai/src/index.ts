@@ -76,7 +76,6 @@ import { providerDefaultsOf } from './provider-data.ts'
 
 export { PiAiAdapter } from './adapter.ts'
 export type { PiAiAdapterOptions } from './adapter.ts'
-export type { PiAiDiagnosticEvent } from './diagnostics.ts'
 export { Config } from './config.ts'
 export type {
   Options,

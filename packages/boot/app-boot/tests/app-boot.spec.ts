@@ -1266,22 +1266,4 @@ describe('boot', () => {
     }
   })
 
-  it('captures startup info/warn/error logs in the replay buffer up to its 1000-entry cap', async () => {
-    const dir = tmp()
-    writeFileSync(join(dir, 'cordis.yml'), '[]\n')
-    const ctx = await boot(NAME, join(dir, 'cordis.yml'), undefined, (hostCtx) => {
-      for (let i = 0; i < 1005; i += 1) {
-        hostCtx.logger('boot-test').warn('entry %d', i)
-      }
-    })
-    try {
-      const buffer = Reflect.get(ctx, Symbol.for('dsh.appBoot.startupLogBuffer')) as Array<{ type: string }>
-      expect(Array.isArray(buffer)).toBe(true)
-      expect(buffer).toHaveLength(1000)
-      expect(buffer.some(entry => entry.type === 'warn')).toBe(true)
-    } finally {
-      await ctx.fiber.dispose()
-    }
-  })
-
 })

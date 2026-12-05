@@ -1,254 +1,79 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { brandString } from '@deepseek-ai/dsh-brand'
+import type { LlmDiagnosticEvent } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { AssistantMessage, AssistantMessageEvent } from '@earendil-works/pi-ai'
-import {
-  createDiagnosticFetch,
-  extractRequestId,
-  sanitizeUrlForDiagnostic,
-  supportsDiagnosticFetch,
-  type PiAiDiagnosticEvent,
-  type PiAiWireObservation,
-} from '../src/diagnostics.ts'
+import { createDiagnosticFetch, supportsDiagnosticFetch, type PiAiWireObservation } from '../src/diagnostics.ts'
 import { PiAiAdapter } from '../src/adapter.ts'
 import { resolveProfiles } from '../src/config.ts'
 import { memoryAuth } from './auth-double.ts'
 
 const streamSimple = vi.hoisted(() => vi.fn())
+vi.mock('@earendil-works/pi-ai/api/openai-completions.lazy', () => ({ openAICompletionsApi: () => ({ stream: streamSimple, streamSimple }) }))
+afterEach(() => { streamSimple.mockReset(); vi.restoreAllMocks() })
 
-vi.mock('@earendil-works/pi-ai/api/openai-completions.lazy', () => ({
-  openAICompletionsApi: () => ({ stream: streamSimple, streamSimple }),
-}))
-
-afterEach(() => {
-  streamSimple.mockReset()
-  vi.restoreAllMocks()
+const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }
+const sampleMsg = (overrides: Partial<AssistantMessage> = {}): AssistantMessage => ({
+  role: 'assistant', content: [{ type: 'text', text: 'ok' }], api: 'openai-completions', provider: 'local-gateway', model: 'local-model',
+  usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: ZERO_COST },
+  stopReason: 'stop', timestamp: Date.now(), ...overrides,
 })
-
-function sampleMessage(overrides: Partial<AssistantMessage> = {}): AssistantMessage {
-  return {
-    role: 'assistant',
-    content: [{ type: 'text', text: 'ok' }],
-    api: 'openai-completions',
-    provider: 'local-gateway',
-    model: 'local-model',
-    usage: {
-      input: 10,
-      output: 5,
-      cacheRead: 0,
-      cacheWrite: 0,
-      totalTokens: 15,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-    },
-    stopReason: 'stop',
-    timestamp: Date.now(),
-    ...overrides,
-  }
-}
-
 async function* yieldEvents(events: readonly AssistantMessageEvent[]): AsyncGenerator<AssistantMessageEvent> {
-  for (const event of events) yield event
+  for (const e of events) yield e
 }
 
-describe('llm-pi-ai diagnostics helpers', () => {
-  it('identifies fetch-capable protocols and sanitizes URLs and request ids', () => {
-    expect(supportsDiagnosticFetch('openai-completions')).toBe(true)
-    expect(supportsDiagnosticFetch('google-generative-ai')).toBe(false)
-    expect(sanitizeUrlForDiagnostic(undefined)).toBeUndefined()
-    expect(sanitizeUrlForDiagnostic('')).toBeUndefined()
-    expect(sanitizeUrlForDiagnostic('https://user:pass@api.example.com/v1?api_key=sec&model=chat')).toBe(
-      'https://***@api.example.com/v1?api_key=%5BREDACTED%5D&model=chat',
-    )
-    expect(sanitizeUrlForDiagnostic('not-a-valid-url')).toBe('not-a-valid-url')
-
-    expect(extractRequestId(new Headers({ 'x-request-id': 'req-1' }))).toBe('req-1')
-    expect(extractRequestId(new Headers({ 'cf-ray': 'ray-9' }))).toBe('ray-9')
-    expect(extractRequestId(new Headers())).toBeUndefined()
-  })
-
-  it('captures wire status, request id, error body snippets, null bodies, stream errors, and fetch throws', async () => {
-    // 200 with streaming chunks and clean EOF.
+describe('llm-pi-ai diagnostics', () => {
+  it('wraps fetch streams, resets observation across SDK retries, and emits PiAiAdapter diagnostics', async () => {
+    expect([supportsDiagnosticFetch('openai-completions'), supportsDiagnosticFetch('google-generative-ai')]).toEqual([true, false])
     const obsOk: PiAiWireObservation = {}
-    const okFetch = createDiagnosticFetch(obsOk, Date.now(), async () => new Response(
-      new ReadableStream({
-        start(controller) {
-          controller.enqueue(new TextEncoder().encode('hello'))
-          controller.close()
-        },
-      }),
-      { status: 200, headers: { 'x-request-id': 'req-ok' } },
-    ))
-    const okRes = await okFetch('https://api.example.com/v1')
-    expect(await okRes.text()).toBe('hello')
-    expect(obsOk.httpStatus).toBe(200)
-    expect(obsOk.requestId).toBe('req-ok')
-    expect(obsOk.ttfbMs).toBeGreaterThanOrEqual(0)
-
-    // 204 null body passes straight through.
-    const obsNull: PiAiWireObservation = {}
-    const nullFetch = createDiagnosticFetch(obsNull, Date.now(), async () => new Response(null, { status: 204 }))
-    const nullRes = await nullFetch('https://api.example.com/v1')
-    expect(nullRes.body).toBeNull()
-
-    // Mid-stream reader failure captures transportError before pi-ai flattens it, and cancel forwards cleanly.
-    const obsStreamErr: PiAiWireObservation = {}
-    const socketErr = new Error('other side closed')
-    const streamErrFetch = createDiagnosticFetch(obsStreamErr, Date.now(), async () => new Response(
-      new ReadableStream({
-        pull() { throw socketErr },
-      }),
-      { status: 200 },
-    ))
-    const errStreamRes = await streamErrFetch('https://api.example.com/v1')
-    await expect(errStreamRes.text()).rejects.toThrow('other side closed')
-    expect(obsStreamErr.transportError).toBe(socketErr)
-
+    const okRes = await createDiagnosticFetch(obsOk, Date.now(), async () => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('hi')); c.close() } }), { status: 200, headers: { 'x-request-id': 'req-ok' } }))('https://x/v1')
+    expect([await okRes.text(), obsOk.httpStatus, obsOk.requestId]).toEqual(['hi', 200, 'req-ok'])
+    expect((await createDiagnosticFetch({}, Date.now(), async () => new Response(null, { status: 204 }))('https://x/v1')).body).toBeNull()
+    const [obsStream, sockErr]: [PiAiWireObservation, Error] = [{}, new Error('closed')]
+    await expect((await createDiagnosticFetch(obsStream, Date.now(), async () => new Response(new ReadableStream({ pull() { throw sockErr } }), { status: 200 }))('https://x/v1')).text()).rejects.toThrow('closed')
+    expect(obsStream.transportError).toBe(sockErr)
     let cancelled = false
-    const obsCancel: PiAiWireObservation = {}
-    const cancelFetch = createDiagnosticFetch(obsCancel, Date.now(), async () => new Response(
-      new ReadableStream({
-        pull() {},
-        cancel() { cancelled = true },
-      }),
-      { status: 200 },
-    ))
-    const cancelRes = await cancelFetch('https://api.example.com/v1')
-    await cancelRes.body!.cancel('done')
-    expect(cancelled).toBe(true)
+    const cRes = await createDiagnosticFetch({}, Date.now(), async () => new Response(new ReadableStream({ pull() {}, cancel() { cancelled = true } }), { status: 200 }))('https://x/v1')
+    await cRes.body!.cancel('done'); expect(cancelled).toBe(true)
+    const obsLong: PiAiWireObservation = {}; const obsEmpty: PiAiWireObservation = {}
+    const obsClone: PiAiWireObservation = {}; const obsThrow: PiAiWireObservation = {}
+    await createDiagnosticFetch(obsLong, Date.now(), async () => new Response('e'.repeat(1200), { status: 502 }))('https://x/v1')
+    await createDiagnosticFetch(obsEmpty, Date.now(), async () => new Response('', { status: 500 }))('https://x/v1')
+    await createDiagnosticFetch(obsClone, Date.now(), async () => { const r = new Response('b', { status: 503 }); r.clone = () => { throw new Error('clone') }; return r })('https://x/v1')
+    await expect(createDiagnosticFetch(obsThrow, Date.now(), async () => { throw new Error('ECONNREFUSED') })('https://x/v1')).rejects.toThrow('ECONNREFUSED')
+    expect([obsLong.errorBodySnippet?.endsWith('...[truncated]'), obsEmpty.errorBodySnippet, obsClone.httpStatus, obsThrow.transportError instanceof Error]).toEqual([true, undefined, 503, true])
 
-    // Non-2xx with long error body, empty error body, and failing clone().text().
-    const obsLongErr: PiAiWireObservation = {}
-    const longErrFetch = createDiagnosticFetch(obsLongErr, Date.now(), async () => new Response('e'.repeat(1200), { status: 502 }))
-    await longErrFetch('https://api.example.com/v1')
-    expect(obsLongErr.errorBodySnippet?.endsWith('...[truncated]')).toBe(true)
+    const retryObs: PiAiWireObservation = {}
+    let attempts = 0
+    const retryFetch = createDiagnosticFetch(retryObs, Date.now(), async () => (++attempts === 1 ? new Response('transient 500', { status: 500, headers: { 'x-request-id': 'r1' } }) : new Response('ok', { status: 200, headers: { 'x-request-id': 'r2' } })))
+    await retryFetch('https://x/v1'); expect(retryObs).toMatchObject({ httpStatus: 500, errorBodySnippet: 'transient 500' })
+    await retryFetch('https://x/v1'); expect(retryObs).toMatchObject({ httpStatus: 200, requestId: 'r2', errorBodySnippet: undefined, transportError: undefined })
 
-    const obsEmptyErr: PiAiWireObservation = {}
-    const emptyErrFetch = createDiagnosticFetch(obsEmptyErr, Date.now(), async () => new Response('', { status: 500 }))
-    await emptyErrFetch('https://api.example.com/v1')
-    expect(obsEmptyErr.errorBodySnippet).toBeUndefined()
-
-    const obsCloneErr: PiAiWireObservation = {}
-    const cloneErrFetch = createDiagnosticFetch(obsCloneErr, Date.now(), async () => {
-      const res = new Response('body', { status: 503 })
-      res.clone = () => { throw new Error('clone failed') }
-      return res
-    })
-    await cloneErrFetch('https://api.example.com/v1')
-    expect(obsCloneErr.httpStatus).toBe(503)
-
-    // Raw fetch rejection captures transportError.
-    const obsThrow: PiAiWireObservation = {}
-    const netErr = new Error('ECONNREFUSED')
-    const throwFetch = createDiagnosticFetch(obsThrow, Date.now(), async () => { throw netErr })
-    await expect(throwFetch('https://api.example.com/v1')).rejects.toThrow('ECONNREFUSED')
-    expect(obsThrow.transportError).toBe(netErr)
-  })
-})
-
-describe('PiAiAdapter diagnostic events', () => {
-  function createAdapter(events: PiAiDiagnosticEvent[]): PiAiAdapter {
-    return new PiAiAdapter({
-      profiles: () => resolveProfiles({
-        'local-gateway': {
-          api: 'openai-completions',
-          baseURL: 'http://127.0.0.1:9/v1',
-          models: [{ id: 'local-model', contextWindow: 8192, maxTokens: 1024 }],
-        },
-      }),
-      resolveApiKey: () => Promise.resolve('test-key'),
-      auth: memoryAuth(),
-      onDiagnostic: event => events.push(event),
-    })
-  }
-
-  it('emits start, completed, error, aborted, and thrown-error diagnostics with sessionId and wire observations', async () => {
-    const recorded: PiAiDiagnosticEvent[] = []
-    const adapter = createAdapter(recorded)
+    const rec: LlmDiagnosticEvent[] = []
+    const profiles = () => resolveProfiles({ 'local-gateway': { api: 'openai-completions', baseURL: 'http://127.0.0.1:9/v1', models: [{ id: 'local-model', input: ['text', 'image'], contextWindow: 8192, maxTokens: 1024 }] } })
+    const adapter = new PiAiAdapter({ profiles, resolveApiKey: () => Promise.resolve('k'), auth: memoryAuth(), onDiagnostic: (e) => { rec.push(e) } })
     const sessionId = brandString<SessionId>('sess-pi-1')
+    const runCase = async (res: () => Response, events: AssistantMessageEvent[]): Promise<void> => {
+      rec.length = 0
+      streamSimple.mockImplementationOnce((_m: unknown, _c: unknown, opts: { fetch?: typeof fetch }) => (async function* () { vi.stubGlobal('fetch', async () => res()); await opts.fetch?.('http://127.0.0.1:9/v1'); yield* yieldEvents(events) })())
+      for await (const _c of adapter.stream({ provider: 'local-gateway', model: 'local-model', messages: [], sessionId })) { /* drain */ }
+    }
 
-    // Completed finish with wrapped fetch capturing x-request-id.
-    streamSimple.mockImplementationOnce((_m: unknown, _c: unknown, opts: { fetch?: typeof fetch }) => {
-      return (async function* () {
-        vi.stubGlobal('fetch', async () => new Response(null, { status: 204, headers: { 'x-request-id': 'req-done' } }))
-        await opts.fetch?.('http://127.0.0.1:9/v1')
-        yield* yieldEvents([{ type: 'done', reason: 'stop', message: sampleMessage() }])
-      })()
-    })
-    for await (const _chunk of adapter.stream({ provider: 'local-gateway', model: 'local-model', messages: [], sessionId })) { /* drain */ }
-    expect(recorded.some(ev => ev.event === 'llm.request.completed' && ev.requestId === 'req-done' && ev.sessionId === 'sess-pi-1')).toBe(true)
+    await runCase(() => new Response(null, { status: 204, headers: { 'x-request-id': 'req-done' } }), [{ type: 'done', reason: 'stop', message: sampleMsg() }])
+    expect(rec.some(ev => ev.event === 'llm.request.completed' && ev.requestId === 'req-done' && ev.sessionId === 'sess-pi-1')).toBe(true)
+    await runCase(() => new Response('bad gw', { status: 502, headers: { 'x-request-id': 'req-err' } }), [{ type: 'error', reason: 'error', error: sampleMsg({ stopReason: 'error', errorMessage: 'HTTP 502' }) }])
+    expect(rec.some(ev => ev.event === 'llm.request.failed' && ev.requestId === 'req-err' && ev.data?.httpStatus === 502)).toBe(true)
+    await runCase(() => new Response(null, { status: 204, headers: { 'x-request-id': 'req-ab' } }), [{ type: 'error', reason: 'aborted', error: sampleMsg({ stopReason: 'aborted', errorMessage: 'cancelled' }) }])
+    expect(rec.some(ev => ev.event === 'llm.request.aborted' && ev.requestId === 'req-ab')).toBe(true)
+    await expect(runCase(() => new Response(null, { status: 204, headers: { 'x-request-id': 'req-th' } }), [])).rejects.toThrow('ended without done/error')
+    expect(rec.some(ev => ev.event === 'llm.request.failed' && ev.requestId === 'req-th')).toBe(true)
 
-    // In-stream error finish with wrapped fetch error observation.
-    recorded.length = 0
-    streamSimple.mockImplementationOnce((_m: unknown, _c: unknown, opts: { fetch?: typeof fetch }) => {
-      return (async function* () {
-        vi.stubGlobal('fetch', async () => new Response('bad gateway', { status: 502, headers: { 'x-request-id': 'req-err' } }))
-        await opts.fetch?.('http://127.0.0.1:9/v1')
-        yield* yieldEvents([{ type: 'error', reason: 'error', error: sampleMessage({ stopReason: 'error', errorMessage: 'HTTP 502' }) }])
-      })()
-    })
-    for await (const _chunk of adapter.stream({ provider: 'local-gateway', model: 'local-model', messages: [], sessionId })) { /* drain */ }
-    expect(recorded.some(ev => ev.event === 'llm.request.failed' && ev.requestId === 'req-err' && ev.data?.httpStatus === 502)).toBe(true)
-
-    // In-stream aborted finish.
-    recorded.length = 0
-    streamSimple.mockImplementationOnce((_m: unknown, _c: unknown, opts: { fetch?: typeof fetch }) => {
-      return (async function* () {
-        vi.stubGlobal('fetch', async () => new Response(null, { status: 204, headers: { 'x-request-id': 'req-abort' } }))
-        await opts.fetch?.('http://127.0.0.1:9/v1')
-        yield* yieldEvents([{ type: 'error', reason: 'aborted', error: sampleMessage({ stopReason: 'aborted', errorMessage: 'cancelled' }) }])
-      })()
-    })
-    for await (const _chunk of adapter.stream({ provider: 'local-gateway', model: 'local-model', messages: [], sessionId })) { /* drain */ }
-    expect(recorded.some(ev => ev.event === 'llm.request.aborted' && ev.requestId === 'req-abort')).toBe(true)
-
-    // Empty stream ends without done/error -> toStreamChunks throws LlmError(STREAM_CLOSED).
-    recorded.length = 0
-    streamSimple.mockImplementationOnce((_m: unknown, _c: unknown, opts: { fetch?: typeof fetch }) => {
-      return (async function* () {
-        vi.stubGlobal('fetch', async () => new Response(null, { status: 204, headers: { 'x-request-id': 'req-throw' } }))
-        await opts.fetch?.('http://127.0.0.1:9/v1')
-      })()
-    })
-    await expect(async () => {
-      for await (const _chunk of adapter.stream({ provider: 'local-gateway', model: 'local-model', messages: [], sessionId })) { /* drain */ }
-    }).rejects.toThrow('ended without done/error')
-    expect(recorded.some(ev => ev.event === 'llm.request.failed' && ev.requestId === 'req-throw')).toBe(true)
-
-    // Non-Error throw before streamSimple (e.g. from resolveAttachments) exercises non-Error message stringification.
-    recorded.length = 0
-    const throwingAdapter = new PiAiAdapter({
-      profiles: () => resolveProfiles({
-        'local-gateway': {
-          api: 'openai-completions',
-          baseURL: 'http://127.0.0.1:9/v1',
-          models: [{ id: 'local-model', input: ['text', 'image'], contextWindow: 8192, maxTokens: 1024 }],
-        },
-      }),
-      resolveApiKey: () => Promise.resolve('test-key'),
-      auth: memoryAuth(),
-      resolveAttachments: () => { throw 'string-failure' },
-      onDiagnostic: event => recorded.push(event),
-    })
-    await expect(async () => {
-      for await (const _chunk of throwingAdapter.stream({
-        provider: 'local-gateway',
-        model: 'local-model',
-        messages: [{ role: 'user', content: [{ type: 'image', attachment: { id: brandString('att-1'), mediaType: 'image/png', bytes: 1, width: 1, height: 1 } as never }] }],
-      })) { /* drain */ }
-    }).rejects.toBe('string-failure')
-    expect(recorded.some(ev => ev.event === 'llm.request.failed' && ev.msg.includes('string-failure'))).toBe(true)
-
-    recorded.length = 0
-    const controller = new AbortController()
-    controller.abort()
-    await expect(async () => {
-      for await (const _chunk of throwingAdapter.stream({
-        provider: 'local-gateway',
-        model: 'local-model',
-        messages: [{ role: 'user', content: [{ type: 'image', attachment: { id: brandString('att-1'), mediaType: 'image/png', bytes: 1, width: 1, height: 1 } as never }] }],
-        signal: controller.signal,
-      })) { /* drain */ }
-    }).rejects.toThrow('aborted by caller')
-    expect(recorded.some(ev => ev.event === 'llm.request.aborted' && ev.level === 'warn')).toBe(true)
+    const throwing = new PiAiAdapter({ profiles, resolveApiKey: () => Promise.resolve('k'), auth: memoryAuth(), resolveAttachments: () => { throw 'str-fail' }, onDiagnostic: (e) => { rec.push(e) } })
+    const imgMsg = [{ role: 'user' as const, content: [{ type: 'image' as const, attachment: { id: brandString('a1'), mediaType: 'image/png', bytes: 1, width: 1, height: 1 } as never }] }]
+    rec.length = 0; await expect(async () => { for await (const _c of throwing.stream({ provider: 'local-gateway', model: 'local-model', messages: imgMsg })) { /* drain */ } }).rejects.toBe('str-fail')
+    expect(rec.some(ev => ev.event === 'llm.request.failed' && ev.msg.includes('str-fail'))).toBe(true)
+    const ac = new AbortController(); ac.abort(); rec.length = 0
+    await expect(async () => { for await (const _c of throwing.stream({ provider: 'local-gateway', model: 'local-model', messages: imgMsg, signal: ac.signal })) { /* drain */ } }).rejects.toThrow('aborted by caller')
+    expect(rec.some(ev => ev.event === 'llm.request.aborted' && ev.level === 'warn')).toBe(true)
   })
 })

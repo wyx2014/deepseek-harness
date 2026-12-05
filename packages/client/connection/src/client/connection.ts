@@ -21,28 +21,24 @@ const MANUAL_RECONNECT = new Error('connection: manual reconnect requested')
 const NETWORK_STATE_CHANGED = new Error('connection: browser network state changed')
 
 function reportConnectionDiagnostic(
-  level: 'warn' | 'error',
-  event: string,
-  msg: string,
-  data?: Record<string, unknown>,
-  error?: unknown,
+  level: 'warn' | 'error', event: string, msg: string, data?: Record<string, unknown>, error?: unknown,
 ): void {
-  const logger = (globalThis as {
-    readonly dshDesktop?: { readonly diagnostics?: { readonly logRendererEvent?: (entry: Record<string, unknown>) => void } }
-  }).dshDesktop?.diagnostics?.logRendererEvent
+  const desktop = (globalThis as {
+    readonly dshDesktop?: { readonly diagnostics?: { readonly logRendererEvent?: (e: Record<string, unknown>) => void } }
+  }).dshDesktop
+  const logger = desktop?.diagnostics?.logRendererEvent
   if (typeof logger !== 'function') return
-  const entry: Record<string, unknown> = { level, module: 'network', event, msg }
-  if (data !== undefined) entry.data = data
-  if (error !== undefined) {
-    entry.error = error instanceof Error
-      ? { name: error.name, message: error.message, ...error.stack === undefined ? {} : { stack: error.stack } }
-      : { message: typeof error === 'string' ? error : JSON.stringify(error) }
-  }
   try {
-    logger(entry)
-  } catch (_ipcSendFailed) {
-    // Diagnostic forwarding must never disrupt reconnect loops.
-  }
+    let err: Record<string, unknown> | undefined
+    if (error instanceof Error) {
+      err = { name: error.name, message: error.message, ...error.stack === undefined ? {} : { stack: error.stack } }
+    } else if (error !== undefined) {
+      let message = '[unserializable]'
+      try { message = typeof error === 'string' ? error : JSON.stringify(error) } catch (_c) { /* fallback */ }
+      err = { message }
+    }
+    logger({ level, module: 'network', event, msg, ...data === undefined ? {} : { data }, ...err === undefined ? {} : { error: err } })
+  } catch (_ipcSendFailed) { /* Diagnostic forwarding must never disrupt reconnect loops. */ }
 }
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {

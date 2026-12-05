@@ -2,13 +2,10 @@ import type { ProductEventMap, ProductEvent } from '@deepseek-ai/dsh-client-prod
 import { WINDOWS_TITLEBAR_HEIGHT, usesCaptionOverlay } from './windows-layout.ts'
 /** Electron shell: desktop project ownership, custom protocol, windows, and lifecycle. */
 
-import { createWriteStream } from 'node:fs'
-import { readFile, stat, unlink, writeFile } from 'node:fs/promises'
+import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { Readable } from 'node:stream'
-import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
-import { DIAGNOSTICS_BUNDLE_PATH, localDateStamp } from '@deepseek-ai/dsh-host-diagnostics'
+import { localDateStamp } from '@deepseek-ai/dsh-host-diagnostics'
 import {
   app,
   BrowserWindow,
@@ -34,7 +31,10 @@ import { installDesktopDirectoryPicker } from './directory-picker.ts'
 import { installMicrophonePermissions } from './microphone-permissions.ts'
 import { DesktopBackendController } from './backend-controller.ts'
 import { DESKTOP_IPC, SCHEME, assertDesktopSender, type DesktopDiagnosticsExportResult, type DesktopUpdateState } from './ipc.ts'
-import { DesktopFileLogger, parseRendererLogEntry } from './file-logger.ts'
+import {
+  attachMainProcessErrorLogging, DesktopFileLogger, exportDiagnosticsBundleToFile,
+  isValidRendererLogSender, parseRendererLogEntry,
+} from './file-logger.ts'
 import { readDeviceInfo } from './device-info.ts'
 import { desktopUpdateReadyConfirmation, formatDesktopMessage, resolveDesktopLocale, resolveDesktopStartupLocale } from './locale.ts'
 import { claimDesktopSingleInstance } from './single-instance.ts'
@@ -96,40 +96,13 @@ const rendererConsole = new RendererConsoleTail()
 app.setAppLogsPath()
 
 const desktopLogger = new DesktopFileLogger({ logsDir: app.getPath('logs') })
-process.on('uncaughtException', (error: Error) => {
+attachMainProcessErrorLogging(desktopLogger)
+app.on('child-process-gone', (_event, d) => {
   desktopLogger.log({
-    level: 'error',
-    process: 'main',
-    module: 'crash',
-    event: 'main.uncaught-exception',
-    msg: `Main uncaught exception: ${error.message}`,
-    error,
-  })
-  reportFatal(error, 'main')
-})
-process.on('unhandledRejection', (reason: unknown) => {
-  desktopLogger.log({
-    level: 'error',
-    process: 'main',
-    module: 'crash',
-    event: 'main.unhandled-rejection',
-    msg: `Main unhandled rejection: ${reason instanceof Error ? reason.message : String(reason)}`,
-    error: reason,
-  })
-})
-app.on('child-process-gone', (_event, details) => {
-  desktopLogger.log({
-    level: 'error',
-    process: 'main',
-    module: 'crash',
-    event: 'main.child-process-gone',
-    msg: `Child process gone (${details.type}): ${details.reason}`,
+    level: 'error', process: 'main', module: 'crash', event: 'main.child-process-gone', msg: `Child process gone (${d.type}): ${d.reason}`,
     data: {
-      type: details.type,
-      reason: details.reason,
-      exitCode: details.exitCode,
-      ...details.serviceName === undefined ? {} : { serviceName: details.serviceName },
-      ...details.name === undefined ? {} : { name: details.name },
+      type: d.type, reason: d.reason, exitCode: d.exitCode,
+      ...d.serviceName === undefined ? {} : { serviceName: d.serviceName }, ...d.name === undefined ? {} : { name: d.name },
     },
   })
 })
@@ -175,15 +148,7 @@ function persistCrashReport(error: unknown, source: CrashReportSource): Promise<
 }
 
 function reportFatal(error: unknown, source: CrashReportSource): void {
-  desktopLogger.log({
-    level: 'error',
-    process: 'main',
-    module: 'crash',
-    event: 'main.fatal',
-    msg: `Fatal desktop error (${source}): ${error instanceof Error ? error.message : String(error)}`,
-    data: { source, phase: backendReady ? 'running' : 'startup' },
-    error,
-  })
+  desktopLogger.log({ level: 'error', process: 'main', module: 'crash', event: 'main.fatal', msg: `Fatal desktop error (${source}): ${error instanceof Error ? error.message : String(error)}`, data: { source, phase: backendReady ? 'running' : 'startup' }, error })
   console.error(error)
   if (shuttingDown) {
     // No dialog during shutdown, but the report still records what failed on the way out.
@@ -401,25 +366,13 @@ async function main(): Promise<void> {
   void pruneCrashReports(app.getPath('logs'))
   const writeRuntimeEnv = (localeId: string): void => {
     desktopLogger.writeRuntimeEnv({
-      appName: process.env.DSH_APP_NAME?.trim() || app.name,
-      appVersion: applicationVersion(),
-      dshVersion: desktopClientVersion(),
-      electronVersion: process.versions.electron,
-      chromeVersion: process.versions.chrome,
-      nodeVersion: process.versions.node,
-      locale: localeId,
+      appName: process.env.DSH_APP_NAME?.trim() || app.name, appVersion: applicationVersion(), dshVersion: desktopClientVersion(),
+      electronVersion: process.versions.electron, chromeVersion: process.versions.chrome,
+      nodeVersion: process.versions.node, locale: localeId,
     })
   }
-  const systemLanguagesInitial = app.getPreferredSystemLanguages()
-  writeRuntimeEnv(resolveDesktopStartupLocale(null, systemLanguagesInitial).id)
-  desktopLogger.log({
-    level: 'info',
-    process: 'main',
-    module: 'boot',
-    event: 'main.startup',
-    msg: `Desktop main starting (${app.name} ${applicationVersion()})`,
-    data: { isPackaged: app.isPackaged, platform: process.platform, arch: process.arch },
-  })
+  writeRuntimeEnv(resolveDesktopStartupLocale(null, app.getPreferredSystemLanguages()).id)
+  desktopLogger.log({ level: 'info', process: 'main', module: 'boot', event: 'main.startup', msg: `Desktop main starting (${app.name} ${applicationVersion()})`, data: { isPackaged: app.isPackaged, platform: process.platform, arch: process.arch } })
   app.on('will-quit', () => { desktopLogger.dispose() })
   const journalDirectory = process.env.DSH_DESKTOP_UPDATE_JOURNAL_DIR
   const updateJournal = journalDirectory === undefined ? undefined : new DesktopUpdateJournal(journalDirectory, app.getVersion())
@@ -474,12 +427,7 @@ async function main(): Promise<void> {
   const ordinaryDialogs = new Set<AbortController>()
   const currentDialogWindow = (): BrowserWindow | undefined => welcomeWindow ?? mainWindow
   const updateOverlays = new DesktopUpdateOverlays()
-  const updateDialog = new DesktopUpdateDialog(
-    fileURLToPath(new URL('./preload-update-dialog.cjs', import.meta.url)),
-    () => locale,
-    updateOverlays,
-    (contents, label) => { desktopLogger.attachWebContents(contents, label) },
-  )
+  const updateDialog = new DesktopUpdateDialog(fileURLToPath(new URL('./preload-update-dialog.cjs', import.meta.url)), () => locale, updateOverlays)
   const isMandatory = (): boolean => mandatoryPolicy?.state.blocking === true
   const ordinaryMessageBox = async (options: UpdateDialogOptions): Promise<Electron.MessageBoxReturnValue> => {
     const controller = new AbortController()
@@ -578,12 +526,8 @@ async function main(): Promise<void> {
     navigation = next
     return next.promise
   }
-  const platformView = new DesktopPlatformView(
-    join(app.getAppPath(), 'lib', 'preload-platform-account.cjs'),
-    () => locale.id === 'zh-CN' ? 'zh_CN' : 'en_US',
-    process.platform === 'win32' ? 'win32' : 'darwin',
-    (contents, label) => { desktopLogger.attachWebContents(contents, label) },
-  )
+  const platformView = new DesktopPlatformView(join(app.getAppPath(), 'lib', 'preload-platform-account.cjs'),
+    () => locale.id === 'zh-CN' ? 'zh_CN' : 'en_US', process.platform === 'win32' ? 'win32' : 'darwin')
   const backend = new DesktopBackendController((onFailure) => {
     const hostInspectPort = developmentHostInspectPort(development)
     const appVersion = process.env.TPCOWORK_APP_VERSION?.trim() || (app.isPackaged ? app.getVersion() : undefined)
@@ -599,16 +543,7 @@ async function main(): Promise<void> {
         ...(appVersion !== undefined && appVersion !== '' ? { TPCOWORK_APP_VERSION: appVersion } : {}),
       }, onFailure,
       primaryRuntime,
-      resources, (next) => { platformView.setSession(next) }, browserPlugin,
-      (line) => {
-        desktopLogger.log({
-          level: 'warn',
-          process: 'main',
-          module: 'host-stderr',
-          event: 'host.stderr',
-          msg: line,
-        })
-      })
+      resources, (next) => { platformView.setSession(next) }, browserPlugin)
     return {
       start: async () => {
         const ready = await host.start()
@@ -805,7 +740,6 @@ async function main(): Promise<void> {
     undefined, undefined, undefined,
     (success, reason) => { void track('desktop_upgrade_download_result', { is_success: success, ...reason === undefined ? {} : { error_reason: reason } }) },
     updateChannel,
-    desktopLogger.createUpdaterLogger(),
   )
 
   const updateSchedule = new DesktopUpdateSchedule(updates, resolveDesktopUpdateScheduleConfig(process.env))
@@ -842,30 +776,7 @@ async function main(): Promise<void> {
       if (backend.host === undefined || hostUrl === undefined || hostCookie === undefined) {
         return Promise.resolve(new Response(null, { status: 503 }))
       }
-      return forwardWebRequest(request, hostUrl, hostCookie).then((response) => {
-        if (response.status >= 500) {
-          desktopLogger.log({
-            level: 'warn',
-            process: 'main',
-            module: 'network',
-            event: 'desktop.forward.http-error',
-            msg: `Forwarded request failed: ${request.method} ${url.pathname} -> ${String(response.status)}`,
-            data: { method: request.method, path: url.pathname, httpStatus: response.status },
-          })
-        }
-        return response
-      }, (error: unknown) => {
-        desktopLogger.log({
-          level: 'error',
-          process: 'main',
-          module: 'network',
-          event: 'desktop.forward.failed',
-          msg: `Forwarded request threw: ${request.method} ${url.pathname}`,
-          data: { method: request.method, path: url.pathname },
-          error,
-        })
-        throw error
-      })
+      return forwardWebRequest(request, hostUrl, hostCookie)
     }
     return Promise.resolve(new Response(null, { status: 404 }))
   })
@@ -988,103 +899,22 @@ async function main(): Promise<void> {
     return readDeviceInfo()
   })
   ipcMain.on(DESKTOP_IPC.diagnosticsLogRenderer, (event, rawEntry: unknown) => {
-    const window = mainWindow
-    if (window === undefined || window.isDestroyed() || event.sender !== window.webContents
-      || event.senderFrame !== window.webContents.mainFrame
-      || !event.senderFrame.url.startsWith(`${SCHEME}://app/`)) return
+    if (!isValidRendererLogSender(event, mainWindow, SCHEME)) return
     const entry = parseRendererLogEntry(rawEntry)
-    if (entry === undefined) return
-    desktopLogger.logRendererEvent(entry)
+    if (entry !== undefined) desktopLogger.logRendererEvent(entry)
   })
   ipcMain.handle(DESKTOP_IPC.diagnosticsExportToFile, async (event, rawOptions: unknown): Promise<DesktopDiagnosticsExportResult> => {
     assertProductSender(event)
-    if (hostUrl === undefined || hostFetch === undefined) {
-      return { canceled: false, error: 'Desktop Host is unavailable' }
+    if (hostUrl === undefined || hostFetch === undefined) return { canceled: false, error: 'Desktop Host is unavailable' }
+    const dialogOpts = {
+      defaultPath: `dsh-diagnostics-${localDateStamp(new Date())}.zip`,
+      filters: [{ name: 'ZIP Archive', extensions: ['zip'] }],
     }
-    const payload: Record<string, unknown> = {}
-    if (typeof rawOptions === 'object' && rawOptions !== null && !Array.isArray(rawOptions)) {
-      const record = rawOptions as Record<string, unknown>
-      if (typeof record.windowHours === 'number' && Number.isFinite(record.windowHours) && record.windowHours > 0) {
-        payload.windowHours = record.windowHours
-      }
-      if (typeof record.sessionId === 'string' && record.sessionId.trim().length > 0) {
-        payload.sessionId = record.sessionId.trim()
-      }
-      if (typeof record.includeSession === 'boolean') {
-        payload.includeSession = record.includeSession
-      }
-    }
-    const owner = mainWindow
-    const defaultName = `dsh-diagnostics-${localDateStamp(new Date())}.zip`
-    const saveResult = owner !== undefined && !owner.isDestroyed()
-      ? await dialog.showSaveDialog(owner, {
-        defaultPath: defaultName,
-        filters: [{ name: 'ZIP Archive', extensions: ['zip'] }],
-      })
-      : await dialog.showSaveDialog({
-        defaultPath: defaultName,
-        filters: [{ name: 'ZIP Archive', extensions: ['zip'] }],
-      })
-    if (saveResult.canceled || saveResult.filePath.length === 0) {
-      return { canceled: true }
-    }
-    const targetPath = saveResult.filePath
-    try {
-      const response = await hostFetch(new URL(DIAGNOSTICS_BUNDLE_PATH, hostUrl).href, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(payload),
-      })
-      if (!response.ok || response.body === null) {
-        await response.body?.cancel()
-        const reason = `Host diagnostics bundle request failed (HTTP ${String(response.status)})`
-        desktopLogger.log({
-          level: 'error',
-          process: 'main',
-          module: 'diagnostics',
-          event: 'diagnostics.export.failed',
-          msg: reason,
-          data: { httpStatus: response.status },
-        })
-        return { canceled: false, error: reason }
-      }
-      const body = response.body
-      const readable = Readable.from((async function* (): AsyncGenerator<Uint8Array> {
-        const reader = body.getReader()
-        try {
-          while (true) {
-            const chunk = await reader.read()
-            if (chunk.done) break
-            yield chunk.value
-          }
-        } finally {
-          reader.releaseLock()
-        }
-      })())
-      await pipeline(readable, createWriteStream(targetPath, { mode: 0o600 }))
-      const info = await stat(targetPath)
-      desktopLogger.log({
-        level: 'info',
-        process: 'main',
-        module: 'diagnostics',
-        event: 'diagnostics.export.completed',
-        msg: 'Exported diagnostic bundle to file',
-        data: { sizeBytes: info.size },
-      })
-      return { canceled: false, filePath: targetPath, sizeBytes: info.size }
-    } catch (error) {
-      await unlink(targetPath).catch(() => undefined)
-      const message = error instanceof Error ? error.message : String(error)
-      desktopLogger.log({
-        level: 'error',
-        process: 'main',
-        module: 'diagnostics',
-        event: 'diagnostics.export.failed',
-        msg: `Failed to export diagnostic bundle: ${message}`,
-        error,
-      })
-      return { canceled: false, error: message }
-    }
+    const saveResult = mainWindow !== undefined && !mainWindow.isDestroyed()
+      ? await dialog.showSaveDialog(mainWindow, dialogOpts)
+      : await dialog.showSaveDialog(dialogOpts)
+    if (saveResult.canceled || saveResult.filePath.length === 0) return { canceled: true }
+    return exportDiagnosticsBundleToFile({ hostUrl, hostFetch, targetPath: saveResult.filePath, rawOptions, logger: desktopLogger })
   })
   const taskNotifications = new DesktopTaskNotifications(() => { focusPrimaryWindow() })
   ipcMain.handle(DESKTOP_IPC.notificationShow, (event, value: unknown) => {
@@ -1502,7 +1332,7 @@ async function main(): Promise<void> {
           return { ok: true }
         },
         skip: enterWorkspace,
-      }, windowIcon, (contents, label) => { desktopLogger.attachWebContents(contents, label) })
+      }, windowIcon)
       const window = welcomeWindow
       window.once('closed', () => {
         void welcomeBackend?.account.state().then((state) => {
@@ -1642,17 +1472,7 @@ async function main(): Promise<void> {
       mandatoryUI?.sync()
       if (state.blocking && !wasBlocking) void updateSchedule.check(false, true).catch((error: unknown) => { console.error(error) })
       wasBlocking = state.blocking
-    }, policyAuth?.request, () => desktopClientMetadata(locale.id), undefined, (scenario, error) => {
-      desktopLogger.log({
-        level: 'warn',
-        process: 'main',
-        module: 'update',
-        event: 'update.policy.check-failed',
-        msg: `Mandatory update policy check failed (${scenario})`,
-        data: { scenario },
-        error,
-      })
-    })
+    }, policyAuth?.request, () => desktopClientMetadata(locale.id))
     const policy = mandatoryPolicy
     mandatoryUI = new DesktopMandatoryUpdateWindow({
       overlays: updateOverlays,
@@ -1661,7 +1481,6 @@ async function main(): Promise<void> {
       policy: () => policy.state, update: () => updates.state,
       refresh: async () => { await Promise.all([checkPolicyManually(), updateSchedule.check(true)]) },
       download: downloadUpdate, install: version => updates.install(version),
-      onWebContents: (contents, label) => { desktopLogger.attachWebContents(contents, label) },
     })
     void mandatoryPolicy.check('launch').then((state) => {
       if (app.isPackaged && state.error === 'authentication-required' && !isQuitting()) queuePolicyAuthentication()

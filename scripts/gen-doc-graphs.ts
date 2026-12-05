@@ -853,8 +853,8 @@ const SERVICE_ROLES: ServiceRole[] = [
     pkg: 'host-diagnostics',
     title: 'Host structured diagnostics and bundle export',
     mode: 'core',
-    consumers: ['llm', 'mcp-client', 'tools', 'api-gateway', 'api-session-controller', 'host-webserver', 'sandbox-local'],
-    note: 'Owns local rolling JSONL logging, precision secret redaction, Cordis logger bridging, and user-initiated schema v2 diagnostic ZIP bundle collection behind ctx.diagnostics and POST /api/diagnostics.bundle.',
+    consumers: ['llm', 'mcp-client', 'tools', 'api-session-controller'],
+    note: 'Owns local rolling JSONL logging, precision secret redaction, Cordis logger bridging, and user-initiated single-tier 10 MiB schema v2 diagnostic ZIP bundle collection behind ctx.diagnostics and POST /api/diagnostics.bundle.',
   },
   {
     key: 'webApp',

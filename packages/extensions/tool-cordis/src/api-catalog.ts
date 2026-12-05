@@ -1022,37 +1022,37 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
   },
   {
     key: 'diagnostics',
-    summary: 'Host Cordis service (`ctx.diagnostics`) owning local rolling JSONL persistence, environment contributors, custom log sources, and user-initiated ZIP bundle export.',
-    description: 'Host Cordis service (`ctx.diagnostics`) owning local rolling JSONL persistence, environment contributors, custom log sources, and user-initiated ZIP bundle export.',
+    summary: 'Host Cordis service (`ctx.diagnostics`) owning rolling JSONL logs and single-tier 10 MiB ZIP export.',
+    description: 'Host Cordis service (`ctx.diagnostics`) owning rolling JSONL logs and single-tier 10 MiB ZIP export.',
     methods: [
       {
         signature: 'log(entry: DiagnosticLogInput): void',
-        description: 'Append one structured diagnostic log entry to the active rolling JSONL log. MCP entries (`process === \'mcp\'`) write to `mcp-YYYY-MM-DD.jsonl`; Host entries write to `host-YYYY-MM-DD.jsonl`.',
-        parameters: [{ name: 'entry', description: 'Structured log input (redacted before persistence).' }],
+        description: 'Append one structured diagnostic log entry to `host-YYYY-MM-DD.jsonl`.',
+        parameters: [{ name: 'entry', description: 'Structured log input.' }],
       },
       {
         signature: 'maskSecrets(text: string): string',
         description: 'Apply redactionVersion 2 rules to arbitrary text.',
         parameters: [{ name: 'text', description: 'Raw input string.' }],
-        returns: 'Redacted string preserving diagnostic codes and IDs.',
+        returns: 'Redacted string.',
       },
       {
         signature: 'registerEnvironmentContributor(id: string, contributor: DiagnosticsEnvironmentContributor): () => void',
-        description: 'Register an environment contributor merged into `environment.json` during bundle collection.',
-        parameters: [{ name: 'id', description: 'Unique contributor identifier.' }, { name: 'contributor', description: 'Sync or async callback returning redacted environment metadata.' }],
-        returns: 'Disposer unregistering the contributor.',
+        description: 'Register an environment contributor merged into `environment.json`.',
+        parameters: [{ name: 'id', description: 'Contributor id.' }, { name: 'contributor', description: 'Sync/async callback.' }],
+        returns: 'Disposer.',
       },
       {
         signature: 'registerLogSource(id: string, source: DiagnosticLogSource): () => void',
-        description: 'Register an additional log file or directory collected into diagnostic bundles.',
-        parameters: [{ name: 'id', description: 'Unique source identifier.' }, { name: 'source', description: 'Directory or single file definition and archive target.' }],
-        returns: 'Disposer unregistering the log source.',
+        description: 'Register an extra log source for diagnostic bundles.',
+        parameters: [{ name: 'id', description: 'Source id.' }, { name: 'source', description: 'Directory or file definition.' }],
+        returns: 'Disposer.',
       },
       {
         signature: 'async collectBundle(options: DiagnosticsBundleOptions = {}): Promise<DiagnosticsBundleResult>',
-        description: 'Collect a schema v2 diagnostic ZIP archive into `$DSH_HOME/tmp/diagnostics/diag-<uuid>.zip`. Callers own invoking `result.dispose()` after reading or streaming the archive.',
-        parameters: [{ name: 'options', description: 'Optional collection window, size cap, profile, session, and crash flags.' }],
-        returns: 'Path, byte length, SHA-256 digest, manifest, and disposer.',
+        description: 'Collect a single-tier 10 MiB schema v2 diagnostic ZIP archive (single-flight).',
+        parameters: [{ name: 'options', description: 'Optional window, size cap, session, and crash flags.' }],
+        returns: 'Bundle handle.',
       },
     ],
   },
@@ -5450,15 +5450,11 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'DiagnosticProcess',
-    declaration: 'export type DiagnosticProcess = \'main\' | \'host\' | \'renderer\' | \'mcp\';',
+    declaration: 'export type DiagnosticProcess = \'main\' | \'host\' | \'renderer\';',
   },
   {
     name: 'DiagnosticsBundleOptions',
-    declaration: 'export interface DiagnosticsBundleOptions {\n    readonly windowHours?: number;\n    readonly maxCompressedBytes?: number;\n    readonly sessionId?: string;\n    readonly includeSession?: boolean;\n    readonly includeCrashes?: boolean;\n    readonly profile?: DiagnosticsBundleProfile;\n}',
-  },
-  {
-    name: 'DiagnosticsBundleProfile',
-    declaration: 'export type DiagnosticsBundleProfile = \'full\' | \'compact\';',
+    declaration: 'export interface DiagnosticsBundleOptions {\n    readonly windowHours?: number;\n    readonly maxCompressedBytes?: number;\n    readonly sessionId?: string;\n    readonly includeSession?: boolean;\n    readonly includeCrashes?: boolean;\n}',
   },
   {
     name: 'DiagnosticsBundleResult',
@@ -5469,16 +5465,12 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type DiagnosticsEnvironmentContributor = () => Record<string, unknown> | Promise<Record<string, unknown>>;',
   },
   {
+    name: 'DiagnosticsEnvironmentSummary',
+    declaration: 'export interface DiagnosticsEnvironmentSummary {\n    readonly appVersion: string;\n    readonly dshVersion: string;\n    readonly platform: string;\n    readonly arch: string;\n    readonly osRelease: string;\n    readonly hubEnv: string;\n    readonly model: string;\n    readonly fallbackActive: boolean;\n    readonly proxyConfigured: boolean;\n}',
+  },
+  {
     name: 'DiagnosticsManifest',
-    declaration: 'export interface DiagnosticsManifest {\n    readonly schemaVersion: typeof DIAGNOSTICS_SCHEMA_VERSION;\n    readonly generatedAt: string;\n    readonly windowHours: number;\n    readonly profile: DiagnosticsBundleProfile;\n    readonly redactionVersion: typeof REDACTION_VERSION;\n    readonly hasSession: boolean;\n    readonly sessionId?: string;\n    readonly counts: DiagnosticsManifestCounts;\n    readonly modules: readonly string[];\n    readonly processes: readonly DiagnosticProcess[];\n    readonly topErrors: readonly DiagnosticsTopError[];\n    readonly files: readonly DiagnosticsManifestFile[];\n    readonly omitted: readonly string[];\n}',
-  },
-  {
-    name: 'DiagnosticsManifestCounts',
-    declaration: 'export interface DiagnosticsManifestCounts {\n    readonly totalLines: number;\n    readonly error: number;\n    readonly warn: number;\n    readonly info: number;\n    readonly debug: number;\n    readonly crashes: number;\n}',
-  },
-  {
-    name: 'DiagnosticsManifestFile',
-    declaration: 'export interface DiagnosticsManifestFile {\n    readonly path: string;\n    readonly bytes: number;\n    readonly lines?: number;\n    readonly truncated: boolean;\n}',
+    declaration: 'export interface DiagnosticsManifest {\n    readonly schemaVersion: typeof DIAGNOSTICS_SCHEMA_VERSION;\n    readonly generatedAt: string;\n    readonly windowHours: number;\n    readonly maxBytes: number;\n    readonly redactionVersion: typeof REDACTION_VERSION;\n    readonly hasSession: boolean;\n    readonly sessionId?: string;\n    readonly truncated: boolean;\n    readonly omittedLines: number;\n    readonly omittedTimeRange: {\n        readonly from: string;\n        readonly to: string;\n    } | null;\n    readonly counts: {\n        readonly totalLines: number;\n        readonly error: number;\n        readonly warn: number;\n        readonly info: number;\n        readonly debug: number;\n        readonly crashes: number;\n    };\n    readonly modules: readonly string[];\n    readonly processes: readonly DiagnosticProcess[];\n    readonly environment: DiagnosticsEnvironmentSummary;\n    readonly topErrors: readonly DiagnosticsTopError[];\n    readonly files: ReadonlyArray<{\n        readonly path: string;\n        readonly bytes: number;\n        readonly lines?: number;\n        readonly truncated: boolean;\n    }>;\n    readonly omitted: readonly string[];\n}',
   },
   {
     name: 'DiagnosticsTopError',

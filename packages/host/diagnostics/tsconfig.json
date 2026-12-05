@@ -45,12 +45,6 @@
       "path": "../../client/connection/tsconfig.host.json"
     },
     {
-      "path": "../../boot/app-boot"
-    },
-    {
-      "path": "../../llm/llm"
-    },
-    {
       "path": "../../mcp/mcp-client"
     }
   ]

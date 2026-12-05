@@ -672,12 +672,7 @@ export class LlmRuntime extends TypertRemoteService {
   @Remote
   async testModel(provider: string, model: string, signal: AbortSignal): Promise<{ ok: boolean; message: string }> {
     const startedAt = Date.now()
-    logLlmDiagnostic(this.ctx, {
-      level: 'info',
-      event: 'llm.test-model.start',
-      msg: `Testing model connectivity for ${provider}/${model}`,
-      data: { provider, model },
-    })
+    logLlmDiagnostic(this.ctx, { level: 'info', event: 'llm.test-model.start', msg: `Testing model ${provider}/${model}`, data: { provider, model } })
     const bounded = AbortSignal.any([signal, AbortSignal.timeout(15_000)])
     try {
       await this.resolveModelInfo(provider, model, bounded)
@@ -685,41 +680,16 @@ export class LlmRuntime extends TypertRemoteService {
         if (chunk.type !== 'finish') continue
         const durationMs = Math.max(0, Date.now() - startedAt)
         if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') {
-          logLlmDiagnostic(this.ctx, {
-            level: 'warn',
-            event: 'llm.test-model.failed',
-            msg: `Model connectivity test failed for ${provider}/${model}: ${chunk.reason.failure.message}`,
-            durationMs,
-            data: { provider, model, reason: chunk.reason.kind, failureCode: chunk.reason.failure.code },
-          })
+          logLlmDiagnostic(this.ctx, { level: 'warn', event: 'llm.test-model.failed', msg: `Model test failed (${provider}/${model}): ${chunk.reason.failure.message}`, durationMs, data: { provider, model, reason: chunk.reason.kind, failureCode: chunk.reason.failure.code } })
           return { ok: false, message: chunk.reason.failure.message }
         }
-        logLlmDiagnostic(this.ctx, {
-          level: 'info',
-          event: 'llm.test-model.completed',
-          msg: `Model connectivity test succeeded for ${provider}/${model}`,
-          durationMs,
-          data: { provider, model, finishReason: chunk.reason.kind },
-        })
+        logLlmDiagnostic(this.ctx, { level: 'info', event: 'llm.test-model.completed', msg: `Model test succeeded (${provider}/${model})`, durationMs, data: { provider, model, finishReason: chunk.reason.kind } })
         return { ok: true, message: '连接成功' }
       }
-      logLlmDiagnostic(this.ctx, {
-        level: 'warn',
-        event: 'llm.test-model.failed',
-        msg: `Model connectivity test ended without finish chunk for ${provider}/${model}`,
-        durationMs: Math.max(0, Date.now() - startedAt),
-        data: { provider, model, reason: 'incomplete-stream' },
-      })
+      logLlmDiagnostic(this.ctx, { level: 'warn', event: 'llm.test-model.failed', msg: `Model test incomplete (${provider}/${model})`, durationMs: Math.max(0, Date.now() - startedAt), data: { provider, model, reason: 'incomplete-stream' } })
       return { ok: false, message: '连接结束，但未收到完整响应' }
     } catch (error: unknown) {
-      logLlmDiagnostic(this.ctx, {
-        level: 'error',
-        event: 'llm.test-model.failed',
-        msg: `Model connectivity test threw for ${provider}/${model}`,
-        durationMs: Math.max(0, Date.now() - startedAt),
-        data: { provider, model, aborted: bounded.aborted },
-        error,
-      })
+      logLlmDiagnostic(this.ctx, { level: 'error', event: 'llm.test-model.failed', msg: `Model test threw (${provider}/${model})`, durationMs: Math.max(0, Date.now() - startedAt), data: { provider, model, aborted: bounded.aborted }, error })
       return { ok: false, message: bounded.aborted ? '连接测试已取消或超时' : error instanceof Error ? error.message : '连接失败' }
     }
   }
@@ -1297,10 +1267,38 @@ export interface LlmDiagnosticEvent {
  * @param event - Structured LLM diagnostic event payload.
  */
 export function logLlmDiagnostic(ctx: Context, event: LlmDiagnosticEvent): void {
-  const diagnostics = ctx.get('diagnostics') as {
-    log(entry: LlmDiagnosticEvent & { readonly module: string }): void
-  } | undefined
+  const diagnostics = ctx.get('diagnostics') as { log(entry: LlmDiagnosticEvent & { readonly module: string }): void } | undefined
   diagnostics?.log({ ...event, module: 'llm' })
+}
+
+const LLM_REQ_ID_HEADERS = [
+  'x-request-id', 'request-id', 'x-deepseek-request-id', 'anthropic-request-id', 'x-amzn-requestid', 'cf-ray',
+] as const
+const LLM_SENSITIVE_QUERY_RE = /(?:key|token|secret|auth|sig|signature|password|passwd|pwd|credential)/iu
+
+/**
+ * Strip URL userinfo and redact sensitive query parameters for LLM diagnostic records.
+ * @param raw - Raw endpoint URL string.
+ * @returns Redacted URL string, or `undefined` when empty.
+ */
+export function sanitizeLlmEndpointUrl(raw: string | undefined): string | undefined {
+  if (!raw) return undefined
+  try {
+    const u = new URL(raw)
+    if (u.username || u.password) { u.username = '***'; u.password = '' }
+    for (const k of [...u.searchParams.keys()]) { if (LLM_SENSITIVE_QUERY_RE.test(k)) u.searchParams.set(k, '[REDACTED]') }
+    return u.toString()
+  } catch (_badUrl) { return raw }
+}
+
+/**
+ * Extract the first provider correlation header from an HTTP response.
+ * @param headers - HTTP response headers.
+ * @returns Request ID string when present.
+ */
+export function extractLlmRequestId(headers: Headers): string | undefined {
+  for (const name of LLM_REQ_ID_HEADERS) { const v = headers.get(name); if (v) return v }
+  return undefined
 }
 
 export default LlmRuntime

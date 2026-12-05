@@ -187,20 +187,12 @@ export function apply(ctx: Context, config: Config = {}, internals: RetryInterna
       }
     agent.session.append('llm/retry', eventData)
     logLlmDiagnostic(ctx, {
-      level: 'warn',
-      event: 'llm.retry.scheduled',
+      level: 'warn', event: 'llm.retry.scheduled',
       msg: `Scheduling LLM retry ${String(retry)} for "${provider}" in ${String(delayMs)}ms (${failure.code})`,
-      sessionId: String(agent.id),
-      ...failure.requestId === undefined ? {} : { requestId: String(failure.requestId) },
+      sessionId: String(agent.id), ...failure.requestId === undefined ? {} : { requestId: String(failure.requestId) },
       data: {
-        provider,
-        turn,
-        step,
-        retry,
-        mode: policy.mode,
+        provider, turn, step, retry, mode: policy.mode, delayMs, failureCode: failure.code,
         ...policy.mode === 'normal' ? { maxRetries: policy.maxRetries } : {},
-        delayMs,
-        failureCode: failure.code,
         ...failure.status === undefined ? {} : { httpStatus: failure.status },
       },
     })

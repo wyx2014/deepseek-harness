@@ -1,787 +1,248 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { strFromU8, unzipSync } from 'fflate'
-import { afterEach, describe, expect, it } from 'vitest'
+import { strFromU8, unzipSync, ZipDeflate } from 'fflate'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { pruneStaleDiagnosticBundles } from '../src/bundle.ts'
 import DiagnosticsService, {
-  DIAGNOSTICS_BUNDLE_PATH,
-  DIAGNOSTICS_SCHEMA_VERSION,
-  installEarlyHostDiagnostics,
-  pruneStaleDiagnosticBundles,
-  REDACTION_VERSION,
-  type DiagnosticsManifest,
+  DIAGNOSTICS_BUNDLE_PATH, DIAGNOSTICS_SCHEMA_VERSION, installEarlyHostDiagnostics, localDateStamp,
+  MAX_BUNDLE_BYTES, REDACTION_VERSION, type DiagnosticsManifest,
 } from '../src/index.ts'
 
 const tempDirs: string[] = []
+const mkTmp = (): string => { const d = mkdtempSync(join(tmpdir(), 'dsh-diag-b-')); tempDirs.push(d); return d }
+const unzip = (p: string): Record<string, string> =>
+  Object.fromEntries(Object.entries(unzipSync(readFileSync(p))).map(([k, v]) => [k, strFromU8(v)]))
+afterEach(() => { for (const d of tempDirs.splice(0)) rmSync(d, { recursive: true, force: true }); vi.restoreAllMocks() })
 
-function makeTempDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), 'dsh-diag-bundle-'))
-  tempDirs.push(dir)
-  return dir
-}
-
-afterEach(() => {
-  while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true })
-  }
-})
-
-function unzipArchive(zipPath: string): Record<string, string> {
-  const raw = unzipSync(readFileSync(zipPath))
-  const out: Record<string, string> = {}
-  for (const [name, bytes] of Object.entries(raw)) {
-    out[name] = strFromU8(bytes)
-  }
-  return out
-}
-
-describe('DiagnosticsService and schema v2 bundle export', () => {
-  it('adopts early host diagnostics, tracks MCP status, merges environment contributors, and collects crashes/pnpm/custom logs', async () => {
-    const root = makeTempDir()
-    const logsDir = join(root, 'logs', 'host')
-    const tmpDir = join(root, 'tmp', 'diagnostics')
-    const desktopLogsDir = join(root, 'desktop-logs')
-    const profileDir = join(root, 'profile')
-    const customDir = join(root, 'custom-logs')
-    mkdirSync(desktopLogsDir, { recursive: true })
-    mkdirSync(join(profileDir, '.plugin-manager', 'logs', 'op-install-1'), { recursive: true })
-    mkdirSync(customDir, { recursive: true })
-    mkdirSync(join(root, 'logs'), { recursive: true })
-
-    writeFileSync(join(desktopLogsDir, 'runtime-env.json'), JSON.stringify({
-      app: { name: 'TP Cowork', version: '1.2.3', dshVersion: '0.2.1' },
-      runtime: { electron: '43.0.0', chrome: '136.0.0', locale: 'zh-CN' },
-    }))
-    writeFileSync(join(desktopLogsDir, 'crash-2026-04-21.log'), 'Crash stack Authorization: Bearer crashsecret123456\n')
-    writeFileSync(join(root, 'logs', 'startup-2026-04-21.log'), 'Startup failure sk-1234567890abcdef\n')
-    writeFileSync(join(profileDir, '.plugin-manager', 'logs', 'op-install-1', 'pnpm.log'), 'ERR_PNPM_FETCH_401 api_key=mysecret\n')
-    writeFileSync(join(desktopLogsDir, 'main-2026-04-21.jsonl'), `${JSON.stringify({
-      ts: new Date().toISOString(),
-      level: 'error',
-      process: 'main',
-      module: 'desktop-main',
-      event: 'main.uncaught',
-      msg: 'Main error with sk-1234567890abcdef',
-    })}\n`)
-    writeFileSync(join(desktopLogsDir, 'renderer-2026-04-21.jsonl'), 'unstructured renderer line\n')
-    writeFileSync(join(customDir, 'extra.log'), 'custom note access_token=secret123\n')
-
+describe('DiagnosticsService and single-tier 10 MiB schema v2 bundle export', () => {
+  it('reconfigures adopted early logger from cordis.yml Config and logs Host stderr at info with rate limit', async () => {
+    const root = mkTmp()
+    const [logsDir, tmpDir] = [join(root, 'logs', 'host'), join(root, 'tmp', 'diagnostics')]
+    mkdirSync(logsDir, { recursive: true }); writeFileSync(join(logsDir, 'host-2020-01-01.jsonl'), '{"msg":"ancient"}\n')
     const ctx = new Context()
-    ctx.provide('profileContext')
-    ctx.set('profileContext', { dir: profileDir })
-    ctx.provide('agentDefaultModel')
-    ctx.set('agentDefaultModel', { currentSelection: () => ({ provider: 'newapi', model: 'deepseek-chat' }) })
-    ctx.provide('loader')
-    ctx.set('loader', {
-      entries: () => [
-        { options: { id: 'ok-plugin', name: '@deepseek-ai/ok' }, disabled: false, fiber: { state: 2 } },
-        { options: { id: 'bad-plugin', name: '@deepseek-ai/bad' }, disabled: false, fiber: { state: 0 } },
-        { options: { id: 'disabled-plugin', name: '@deepseek-ai/off' }, disabled: true, fiber: undefined },
-      ],
-    })
-
-    const disposeEarly = installEarlyHostDiagnostics(ctx, { logsDir, captureStderr: false })
-    ctx.logger('boot').warn('early warning before DiagnosticsService mounted')
-    const fiber = await ctx.plugin(DiagnosticsService, {
-      logsDir,
-      tmpDir,
-      desktopLogsDir,
-      captureStderr: false,
-    })
-
-    const diag = ctx.diagnostics
-    expect(diag.maskSecrets('api_key=abc123 code=500')).toBe('api_key=[REDACTED] code=500')
-
-    ctx.emit('mcp/connection-status', {
-      serverName: 'weather',
-      state: 'connected',
-      generation: 1,
-      toolCount: 3,
-      observedAt: Date.now(),
-    })
-    diag.log({
-      level: 'error',
-      process: 'mcp',
-      module: 'mcp',
-      event: 'mcp.tools.call.failed',
-      msg: 'MCP call failed with Bearer secret99999999',
-      sessionId: 'sess-123',
-      requestId: 'req-456',
-      data: { serverName: 'weather', transport: 'streamable-http' },
-    })
-    diag.log({
-      level: 'info',
-      module: 'llm',
-      event: 'llm.request.completed',
-      msg: 'LLM finished',
-      durationMs: 215,
-    })
-
-    const disposeContrib1 = diag.registerEnvironmentContributor('tpcowork', () => ({
-      tpcowork: { skillhubBaseURL: 'https://skillhub.corp.local', apiKey: 'must-redact' },
-    }))
-    const disposeContrib2 = diag.registerEnvironmentContributor('custom-section', async () => ({
-      featureFlag: true,
-    }))
-    const disposeContribBad = diag.registerEnvironmentContributor('broken', () => {
-      throw new Error('contributor boom sk-1234567890abcdef')
-    })
-    const disposeExtraSource = diag.registerLogSource('custom', {
-      dir: customDir,
-      archiveDir: 'extra-logs',
-    })
-    expect(() => diag.registerEnvironmentContributor(' ', () => ({}))).toThrow()
-    expect(() => diag.registerLogSource(' ', { dir: customDir, archiveDir: 'x' })).toThrow()
-    expect(() => diag.registerLogSource('empty', { archiveDir: 'x' })).toThrow()
-
-    const bundle = await diag.collectBundle({ windowHours: 24, includeCrashes: true })
-    expect(existsSync(bundle.zipPath)).toBe(true)
-    const digest = createHash('sha256').update(readFileSync(bundle.zipPath)).digest('hex')
-    expect(bundle.sha256).toBe(digest)
-
-    const files = unzipArchive(bundle.zipPath)
-    const manifest = JSON.parse(files['manifest.json']!) as DiagnosticsManifest
-    expect(manifest.schemaVersion).toBe(DIAGNOSTICS_SCHEMA_VERSION)
-    expect(manifest.redactionVersion).toBe(REDACTION_VERSION)
-    expect(manifest.profile).toBe('full')
-    expect(manifest.counts.error).toBeGreaterThanOrEqual(2)
-    expect(manifest.counts.warn).toBeGreaterThanOrEqual(1)
-    expect(manifest.counts.crashes).toBe(2)
-    expect(manifest.processes).toEqual(expect.arrayContaining(['main', 'host', 'renderer', 'mcp']))
-    expect(manifest.topErrors.length).toBeGreaterThan(0)
-    expect(manifest.omitted.some(item => item.includes('broken') && !item.includes('sk-1234567890abcdef'))).toBe(true)
-
-    const env = JSON.parse(files['environment.json']!) as Record<string, unknown>
-    expect(env.app).toMatchObject({ name: 'TP Cowork', version: '1.2.3' })
-    expect(env.tpcowork).toEqual({ skillhubBaseURL: 'https://skillhub.corp.local', apiKey: '[REDACTED]' })
-    expect(env['custom-section']).toEqual({ featureFlag: true })
-    expect(env.plugins).toEqual({
-      loaded: ['ok-plugin (@deepseek-ai/ok)'],
-      failed: ['bad-plugin (@deepseek-ai/bad)'],
-    })
-    expect((env.mcp as { servers: Array<Record<string, unknown>> }).servers[0]).toMatchObject({
-      name: 'weather',
-      transport: 'http',
-      toolCount: 3,
-    })
-
-    expect(files['crashes/crash-2026-04-21.log']).toContain('Bearer [REDACTED]')
-    expect(files['crashes/startup-2026-04-21.log']).not.toContain('sk-1234567890abcdef')
-    expect(files['crashes/pnpm-failed-op-install-1.log']).toContain('api_key=[REDACTED]')
-    expect(files['extra-logs/extra.log']).toContain('access_token=[REDACTED]')
-    expect(files['logs/host.jsonl']).toContain('early warning before DiagnosticsService mounted')
-    expect(files['logs/mcp.jsonl']).toContain('Bearer [REDACTED]')
-    expect(files['logs/main.jsonl']).not.toContain('sk-1234567890abcdef')
-
-    await bundle.dispose()
-    expect(existsSync(bundle.zipPath)).toBe(false)
-    await bundle.dispose()
-
-    disposeContrib1()
-    disposeContrib2()
-    disposeContribBad()
-    disposeExtraSource()
-    await fiber.dispose()
-    disposeEarly()
+    const disposeEarly = installEarlyHostDiagnostics(ctx, { logsDir, maxFileBytes: 1 << 20, maxTotalBytes: 2 << 20, retentionDays: 7, maxEntryChars: 4096, loggerLevel: 'warn', captureStderr: true })
+    ctx.logger('pre').info('pre-adopt-log')
+    for (let i = 0; i < 102; i += 1) process.stderr.write(`early-stderr-${String(i)}\n`)
+    const fiber = await ctx.plugin(DiagnosticsService, { logsDir, tmpDir, loggerLevel: 'debug', maxFileBytes: 64 << 10, maxTotalBytes: 256 << 10, retentionDays: 1, maxEntryChars: 300, captureStderr: false })
+    expect(existsSync(join(logsDir, 'host-2020-01-01.jsonl'))).toBe(false)
+    ctx.logger('reconf').debug('debug-now-active'); ctx.diagnostics.log({ level: 'info', module: 'reconf', msg: 'A'.repeat(400) })
+    process.stderr.write('stderr-disabled-after-reconfigure\n')
+    const bundle = await ctx.diagnostics.collectBundle({ includeCrashes: true })
+    const hostLines = unzip(bundle.zipPath)['logs/host.jsonl']!.trim().split('\n').map(l => JSON.parse(l) as Record<string, unknown>)
+    const stderrEntries = hostLines.filter(e => e.module === 'stderr')
+    expect(stderrEntries.length > 0 && stderrEntries.every(e => e.level === 'info')).toBe(true)
+    expect(stderrEntries.some(e => e.msg === 'omitted 2 stderr lines')).toBe(true)
+    expect(stderrEntries.some(e => String(e.msg).includes('stderr-disabled-after-reconfigure'))).toBe(false)
+    expect(hostLines.some(e => e.level === 'debug' && String(e.msg).includes('debug-now-active'))).toBe(true)
+    expect(hostLines.some(e => e.module === 'reconf' && String(e.msg).endsWith('...[truncated]'))).toBe(true)
+    await bundle.dispose(); await fiber.dispose()
+    const ctx2 = new Context()
+    const d2 = installEarlyHostDiagnostics(ctx2, { logsDir, captureStderr: false })
+    await (await ctx2.plugin(DiagnosticsService, { logsDir, tmpDir, captureStderr: false })).dispose()
+    await (await ctx2.plugin(DiagnosticsService, { logsDir, tmpDir, captureStderr: true })).dispose()
+    d2(); await (await ctx2.plugin(DiagnosticsService, { logsDir, tmpDir, captureStderr: false })).dispose()
+    disposeEarly(); disposeEarly()
   })
 
-  it('enforces P0 > P1 > P2 quotas so INFO floods never evict ERROR/WARN logs and respects compact caps', async () => {
-    const root = makeTempDir()
-    const logsDir = join(root, 'logs', 'host')
-    const tmpDir = join(root, 'tmp', 'diagnostics')
-
+  it('trims oldest lines across all levels with omittedTimeRange, single-pass zip, and single-flight', async () => {
+    const root = mkTmp()
+    const [logsDir, tmpDir] = [join(root, 'logs', 'host'), join(root, 'tmp', 'diagnostics')]
+    mkdirSync(logsDir, { recursive: true })
+    const [todayLog, baseMs] = [join(logsDir, `host-${localDateStamp(new Date())}.jsonl`), Date.now() - 200_000]
+    writeFileSync(todayLog, `${Array.from({ length: 180 }, (_, i) => JSON.stringify({ ts: new Date(baseMs + i * 1000).toISOString(), level: i % 2 === 0 ? 'error' : 'warn', process: 'host', module: 'llm', event: 'llm.request.failed', msg: `ERROR_SEQ_${String(i).padStart(3, '0')}_${'payload-'.repeat(25)}` })).join('\n')}\n`)
     const ctx = new Context()
     const fiber = await ctx.plugin(DiagnosticsService, { logsDir, tmpDir, captureStderr: false })
-
-    // Emit P0 error & warn records first.
-    for (let i = 0; i < 6; i += 1) {
-      ctx.diagnostics.log({
-        level: i % 2 === 0 ? 'error' : 'warn',
-        module: 'llm',
-        event: 'llm.request.failed',
-        msg: `CRITICAL_P0_RECORD_${String(i)}`,
-      })
-    }
-    // Flood high-entropy INFO lines (P2) that cannot compress to tiny bytes.
-    for (let i = 0; i < 200; i += 1) {
-      const noise = createHash('sha256').update(`noise-${String(i)}`).digest('hex').repeat(8)
-      ctx.diagnostics.log({
-        level: 'info',
-        module: 'chatty',
-        event: 'chatty.info',
-        msg: `P2_INFO_${String(i)}_${noise}`,
-      })
-    }
-
-    const capBytes = 12 * 1024
-    const bundle = await ctx.diagnostics.collectBundle({
-      profile: 'compact',
-      maxCompressedBytes: capBytes,
-      includeCrashes: false,
-    })
-
-    expect(bundle.sizeBytes).toBeLessThanOrEqual(capBytes)
-    const files = unzipArchive(bundle.zipPath)
-    const hostLog = files['logs/host.jsonl']!
-    // Every single P0 error/warn record MUST survive.
-    for (let i = 0; i < 6; i += 1) {
-      expect(hostLog).toContain(`CRITICAL_P0_RECORD_${String(i)}`)
-    }
-    // Some P2 info records must have been omitted to satisfy the cap.
-    expect(bundle.manifest.counts.error).toBe(3)
-    expect(bundle.manifest.counts.warn).toBe(3)
-    expect(bundle.manifest.counts.info).toBeLessThan(200)
-    expect(bundle.manifest.omitted.some(item => item.includes('older info/debug lines'))).toBe(true)
-
-    await bundle.dispose()
-    await fiber.dispose()
+    const pushSpy = vi.spyOn(ZipDeflate.prototype, 'push')
+    const [b1, b2] = await Promise.all([
+      ctx.diagnostics.collectBundle({ maxCompressedBytes: 10240, includeCrashes: false }),
+      ctx.diagnostics.collectBundle({ maxCompressedBytes: 10240, includeCrashes: false }),
+    ])
+    expect(pushSpy).toHaveBeenCalledTimes(5); pushSpy.mockRestore()
+    expect(b1.zipPath).toBe(b2.zipPath); expect(b1.sizeBytes).toBeLessThanOrEqual(10240)
+    expect(b1.manifest).toMatchObject({ truncated: true, omittedTimeRange: { from: new Date(baseMs).toISOString() } })
+    expect(b1.manifest.omittedLines).toBeGreaterThan(0)
+    const hostText = unzip(b1.zipPath)['logs/host.jsonl']!
+    expect(hostText).toContain('ERROR_SEQ_179_'); expect(hostText).not.toContain('ERROR_SEQ_000_')
+    await b1.dispose(); await b1.dispose(); expect(existsSync(b1.zipPath)).toBe(true)
+    await b2.dispose(); expect(existsSync(b1.zipPath)).toBe(false)
+    writeFileSync(todayLog, `${Array.from({ length: 40 }, (_, i) => JSON.stringify({ ts: new Date(baseMs + i * 1000).toISOString(), level: 'error', process: 'host', module: 'e', msg: randomBytes(400).toString('base64') })).join('\n')}\n`)
+    const tight = await ctx.diagnostics.collectBundle({ maxCompressedBytes: 8192, includeCrashes: false })
+    expect(tight.sizeBytes).toBeLessThanOrEqual(8192); expect(tight.manifest.truncated).toBe(true)
+    await tight.dispose(); await fiber.dispose()
   })
 
-  it('exports full root session and subagent logs redacted while excluding binary media', async () => {
-    const root = makeTempDir()
-    const logsDir = join(root, 'logs', 'host')
-    const tmpDir = join(root, 'tmp', 'diagnostics')
-
-    const rootId = brandString<SessionId>('root-session-1')
-    const childId = brandString<SessionId>('child-session-2')
-    let flushed = 0
-
-    const makeHandle = (id: SessionId, secret: string) => ({
-      header: {
-        version: 4,
-        id,
-        createdAt: '2026-04-21T00:00:00.000Z',
-        cwd: '/tmp/workspace',
-        isSeeded: false,
-      },
-      read: async () => ({
-        events: [
-          { seq: 1, type: 'user/message', time: 1000, data: { text: `prompt with ${secret}` } },
-          { seq: 2, type: 'assistant/message', time: 2000, data: { text: 'ok code=200' } },
-        ],
-      }),
-      close: async () => {},
-    })
-
-    const ctx = new Context()
-    ctx.provide('sessions')
-    ctx.set('sessions', {
-      get: (id: SessionId) => id === rootId ? { id } : undefined,
-      flush: async () => { flushed += 1 },
-    })
-    ctx.provide('sessionPersistence')
-    ctx.set('sessionPersistence', {
-      open: async (id: SessionId) => {
-        if (id === rootId) return makeHandle(rootId, 'sk-rootsecret123456')
-        if (id === childId) return makeHandle(childId, 'Bearer childsecret123456')
-        const err = new Error('not found')
-        err.name = 'SessionPersistenceNotFoundError'
-        throw err
-      },
-    })
-    ctx.provide('sessionQuery')
-    ctx.set('sessionQuery', {
-      traceSession: async () => ({
-        session: { header: { id: rootId } },
-        descendants: [
-          { session: { header: { id: childId } }, descendants: [] },
-        ],
-      }),
-    })
-
-    const fiber = await ctx.plugin(DiagnosticsService, { logsDir, tmpDir, captureStderr: false })
-    const bundle = await ctx.diagnostics.collectBundle({
-      includeSession: true,
-      sessionId: 'root-session-1',
-    })
-
-    expect(flushed).toBe(1)
-    expect(bundle.manifest.hasSession).toBe(true)
-    expect(bundle.manifest.sessionId).toBe('root-session-1')
-
-    const files = unzipArchive(bundle.zipPath)
-    expect(files['session/session.v4.jsonl']).toBeDefined()
-    expect(files['session/session.v4.jsonl']).not.toContain('sk-rootsecret123456')
-    expect(files['session/session.v4.jsonl']).toContain('code=200')
-    expect(files['session/subagents/child-session-2/session.v4.jsonl']).toBeDefined()
-    expect(files['session/subagents/child-session-2/session.v4.jsonl']).toContain('Bearer [REDACTED]')
-    const meta = JSON.parse(files['session/session-meta.json']!) as Record<string, unknown>
-    expect(meta).toMatchObject({ sessionId: 'root-session-1', subagentCount: 1, binaryMediaExcluded: true })
-    // Verify no binary attachment files are included.
-    expect(Object.keys(files).some(path => path.startsWith('session/attachments/'))).toBe(false)
-
-    await bundle.dispose()
-    await fiber.dispose()
-  })
-
-  it('serves POST /api/diagnostics.bundle over connection.fetch with validation, no-store header, and temp cleanup', async () => {
-    const root = makeTempDir()
-    const logsDir = join(root, 'logs', 'host')
-    const tmpDir = join(root, 'tmp', 'diagnostics')
-
-    let registeredRoute: {
-      path: string
-      methods: readonly string[]
-      fetch: (request: Request) => Promise<Response>
-    } | undefined
-
-    const ctx = new Context()
-    ctx.provide('connection')
-    ctx.set('connection', {
-      fetch: {
-        register: (route: NonNullable<typeof registeredRoute>) => {
-          registeredRoute = route
-          return async () => { registeredRoute = undefined }
-        },
-      },
-    })
-    const fiber = await ctx.plugin(DiagnosticsService, { logsDir, tmpDir, captureStderr: false })
-
-    expect(registeredRoute?.path).toBe(DIAGNOSTICS_BUNDLE_PATH)
-    expect(registeredRoute?.methods).toEqual(['POST'])
-
-    const badJson = await registeredRoute!.fetch(new Request('http://localhost/api/diagnostics.bundle', {
-      method: 'POST',
-      body: '{invalid',
-    }))
-    expect(badJson.status).toBe(400)
-    expect(badJson.headers.get('cache-control')).toBe('no-store')
-
-    const badBody = await registeredRoute!.fetch(new Request('http://localhost/api/diagnostics.bundle', {
-      method: 'POST',
-      body: JSON.stringify({ profile: 'invalid-profile' }),
-    }))
-    expect(badBody.status).toBe(400)
-
-    const badWindow = await registeredRoute!.fetch(new Request('http://localhost/api/diagnostics.bundle', {
-      method: 'POST',
-      body: JSON.stringify({ windowHours: -1 }),
-    }))
-    expect(badWindow.status).toBe(400)
-
-    ctx.diagnostics.log({ level: 'error', module: 'network', msg: 'route test error' })
-    const ok = await registeredRoute!.fetch(new Request('http://localhost/api/diagnostics.bundle', {
-      method: 'POST',
-      body: JSON.stringify({ windowHours: 24, profile: 'full' }),
-    }))
-    expect(ok.status).toBe(200)
-    expect(ok.headers.get('content-type')).toBe('application/zip')
-    expect(ok.headers.get('cache-control')).toBe('no-store')
-    expect(ok.headers.get('x-diagnostics-sha256')).toMatch(/^[0-9a-f]{64}$/u)
-
-    const buf = Buffer.from(await ok.arrayBuffer())
-    expect(createHash('sha256').update(buf).digest('hex')).toBe(ok.headers.get('x-diagnostics-sha256'))
-    const extracted = unzipSync(buf)
-    expect(extracted['manifest.json']).toBeDefined()
-    expect(extracted['environment.json']).toBeDefined()
-
-    // Test stale temporary bundle cleanup directly (both stale removed and fresh retained).
-    const staleZip = join(tmpDir, 'diag-00000000-0000-4000-8000-000000000001.zip')
-    const freshZip = join(tmpDir, 'diag-00000000-0000-4000-8000-000000000002.zip')
-    writeFileSync(staleZip, 'stale')
-    writeFileSync(freshZip, 'fresh')
-    const oldTime = new Date(Date.now() - 2 * 60 * 60 * 1000)
-    utimesSync(staleZip, oldTime, oldTime)
-    await pruneStaleDiagnosticBundles(tmpDir, 60 * 60 * 1000)
-    expect(existsSync(staleZip)).toBe(false)
-    expect(existsSync(freshZip)).toBe(true)
-
-    await fiber.dispose()
-  })
-
-  it('covers early stderr capture, default paths, validation errors, session failure/trimming, log sources, and error aggregation', async () => {
-    const root = makeTempDir()
-    const prevDshHome = process.env.DSH_HOME
-    const prevHttpProxy = process.env.HTTP_PROXY
-    const prevHttpsProxy = process.env.HTTPS_PROXY
-    const prevCa = process.env.NODE_EXTRA_CA_CERTS
-    process.env.DSH_HOME = root
-    process.env.HTTP_PROXY = 'http://user:pass@proxy.local:8080'
-    process.env.HTTPS_PROXY = 'http://proxy.local:8443'
-    process.env.NODE_EXTRA_CA_CERTS = '/etc/ssl/corp.pem'
-
+  it('redacts session/subagent JSONL structurally without breaking JSON escapes and enforces HTTP validation + caps', async () => {
+    const root = mkTmp()
+    const prevEnv: ReadonlyArray<readonly [string, string | undefined]> = [['DSH_HOME', process.env.DSH_HOME], ['HTTP_PROXY', process.env.HTTP_PROXY], ['HTTPS_PROXY', process.env.HTTPS_PROXY], ['NODE_EXTRA_CA_CERTS', process.env.NODE_EXTRA_CA_CERTS]]
+    Object.assign(process.env, { DSH_HOME: root, HTTP_PROXY: 'http://u:p@proxy.local:8080', HTTPS_PROXY: 'http://proxy.local:8443', NODE_EXTRA_CA_CERTS: '/etc/ssl/corp.pem' })
     try {
-      const desktopLogsDir = join(root, 'desktop-logs')
-      const profileDir = join(root, 'profile')
-      const customDir = join(root, 'custom-dir')
-      const logSourceDir = join(root, 'extra-jsonl-dir')
-      mkdirSync(desktopLogsDir, { recursive: true })
-      mkdirSync(join(profileDir, '.plugin-manager', 'logs', 'op-a'), { recursive: true })
-      mkdirSync(join(profileDir, '.plugin-manager', 'logs', 'op-b'), { recursive: true })
-      mkdirSync(join(profileDir, '.plugin-manager', 'logs', 'op-empty'), { recursive: true })
-      mkdirSync(customDir, { recursive: true })
-      mkdirSync(logSourceDir, { recursive: true })
-      mkdirSync(join(root, 'logs'), { recursive: true })
-
-      // Non-object runtime-env.json + multiple crash/startup/pnpm logs with matching mtimeMs tie-breakers.
-      writeFileSync(join(desktopLogsDir, 'runtime-env.json'), '[]')
+      const [desktopDir, customDir, extraLogDir] = [join(root, 'desktop'), join(root, 'custom'), join(root, 'extra-logs')]
+      for (const dir of [desktopDir, customDir, extraLogDir, join(root, 'logs')]) mkdirSync(dir, { recursive: true })
+      writeFileSync(join(desktopDir, 'runtime-env.json'), JSON.stringify({ app: { name: 'TP Cowork', version: '1.2.3', dshVersion: '0.2.1' }, runtime: { electron: '43.0.0', chrome: '136.0.0', locale: 'zh-CN' } }))
       const sameTime = new Date(Date.now() - 10_000)
-      writeFileSync(join(desktopLogsDir, 'crash-2026-04-20.log'), 'x'.repeat(600 * 1024))
-      writeFileSync(join(desktopLogsDir, 'crash-2026-04-21.log'), 'recent crash')
-      utimesSync(join(desktopLogsDir, 'crash-2026-04-20.log'), sameTime, sameTime)
-      utimesSync(join(desktopLogsDir, 'crash-2026-04-21.log'), sameTime, sameTime)
-      mkdirSync(join(desktopLogsDir, 'crash-dir.log'))
-      const ancientCrash = join(desktopLogsDir, 'crash-2026-01-01.log')
-      writeFileSync(ancientCrash, 'too old crash')
-      const oldDate = new Date(Date.now() - 20 * 24 * 60 * 60 * 1000)
-      utimesSync(ancientCrash, oldDate, oldDate)
-      writeFileSync(join(root, 'logs', 'startup-2026-04-20.log'), 'startup 1')
-      writeFileSync(join(root, 'logs', 'startup-2026-04-21.log'), 'startup 2')
-      utimesSync(join(root, 'logs', 'startup-2026-04-20.log'), sameTime, sameTime)
-      utimesSync(join(root, 'logs', 'startup-2026-04-21.log'), sameTime, sameTime)
-      writeFileSync(join(profileDir, '.plugin-manager', 'logs', 'op-a', 'pnpm.log'), 'pnpm err a')
-      writeFileSync(join(profileDir, '.plugin-manager', 'logs', 'op-b', 'pnpm.log'), 'pnpm err b')
-      const oldPnpm = join(profileDir, '.plugin-manager', 'logs', 'op-empty', 'pnpm.log')
-      writeFileSync(oldPnpm, 'stale pnpm')
-      utimesSync(oldPnpm, oldDate, oldDate)
+      writeFileSync(join(desktopDir, 'crash-1.log'), `${'a'.repeat(530 * 1024)}TAIL_MARKER`)
+      writeFileSync(join(desktopDir, 'crash-2.log'), 'api_key=a '.repeat(40_000)); writeFileSync(join(desktopDir, 'crash-3.log'), 'small crash')
+      utimesSync(join(desktopDir, 'crash-1.log'), sameTime, sameTime); utimesSync(join(desktopDir, 'crash-2.log'), sameTime, sameTime)
+      mkdirSync(join(desktopDir, 'crash-dir.log'))
+      const oldCrash = join(desktopDir, 'crash-old.log')
+      writeFileSync(oldCrash, 'old'); utimesSync(oldCrash, new Date(Date.now() - 20 * 86_400_000), new Date(Date.now() - 20 * 86_400_000))
+      writeFileSync(join(root, 'startup-1.log'), 'sk-1234567890abcdef')
+      const staleMain = join(desktopDir, 'main-2026-04-01.jsonl')
+      writeFileSync(staleMain, `${JSON.stringify({ ts: new Date().toISOString(), level: 'error', process: 'main', module: 'stale', msg: 'STALE_MTIME' })}\n`)
+      utimesSync(staleMain, new Date(Date.now() - 48 * 3_600_000), new Date(Date.now() - 48 * 3_600_000))
 
-      // Rotated logs + malformed JSONL lines + duplicate errors (older + newer without session/request) + debug lines.
-      const nowIso = new Date().toISOString()
-      const earlierIso = new Date(Date.now() - 5000).toISOString()
-      const laterIso = new Date(Date.now() + 1000).toISOString()
-      writeFileSync(join(desktopLogsDir, 'main-2026-04-21.jsonl.2'), `${JSON.stringify({ ts: nowIso, level: 'debug', process: 'main', module: 'boot', msg: 'debug line' })}\n`)
-      writeFileSync(join(desktopLogsDir, 'main-2026-04-21.jsonl.1'), [
-        JSON.stringify({ level: 'unknown-level', process: 'invalid', module: '', msg: 'fallback line', ts: 'not-a-date' }),
-        JSON.stringify({ level: 'info', msg: 'missing ts line' }),
-      ].join('\n') + '\n')
-      writeFileSync(join(desktopLogsDir, 'main-2026-04-21.jsonl'), [
-        JSON.stringify({ ts: nowIso, level: 'error', process: 'main', module: 'net', event: 'net.err', msg: 'same error', sessionId: 's1', requestId: 'r1' }),
-        JSON.stringify({ ts: earlierIso, level: 'error', process: 'main', module: 'net', event: 'net.err', msg: 'same error' }),
-        JSON.stringify({ ts: laterIso, level: 'error', process: 'main', module: 'net', event: 'net.err', msg: 'same error' }),
-        JSON.stringify({ ts: laterIso, level: 'error', process: 'main', module: 'net', event: 'net.err', msg: 'same error', sessionId: 's2', requestId: 'r2' }),
-        JSON.stringify({ ts: nowIso, level: 'error', process: 'main', module: 'net', event: 'net.err', msg: 'other error' }),
-      ].join('\n') + '\n')
+      const now = Date.now()
+      const [t0, t1, today] = [new Date(now - 3000).toISOString(), new Date(now - 1000).toISOString(), localDateStamp(new Date())]
+      writeFileSync(join(desktopDir, `main-${today}.jsonl.1`), `${JSON.stringify({ level: 'unknown', process: 'invalid', module: '', msg: 'fb', ts: 'bad-ts' })}\n${JSON.stringify({ level: 'debug', msg: 'missing-ts' })}\n`)
+      writeFileSync(join(desktopDir, `main-${today}.jsonl`), `${[
+        { ts: t0, level: 'error', process: 'main', module: 'net', event: 'e.rare', msg: 'rare error' },
+        { ts: t0, level: 'warn', process: 'main', module: 'net', event: 'w.freq', msg: 'frequent warn', sessionId: 's1', requestId: 'r1' },
+        { ts: t1, level: 'warn', process: 'main', module: 'net', event: 'w.freq', msg: 'frequent warn', sessionId: 's2', requestId: 'r2' },
+        { ts: t1, level: 'warn', process: 'main', module: 'net', event: 'w.freq', msg: 'frequent warn' },
+        { ts: t1, level: 'warn', process: 'main', module: 'net', event: 'tie', msg: 'tie warn' },
+        { ts: t1, level: 'error', process: 'main', module: 'net', event: 'tie', msg: 'tie err' },
+        { ts: t1, level: 'error', process: 'main', module: 'net', event: 'tie2', msg: 'tie err 2' },
+      ].map(l => JSON.stringify(l)).join('\n')}\n`)
+      writeFileSync(join(desktopDir, `renderer-${today}.jsonl`), 'raw renderer line\n')
+      const extraJsonl = join(extraLogDir, 'extra.jsonl')
+      writeFileSync(extraJsonl, `${JSON.stringify({ ts: t1, level: 'warn', process: 'host', module: 'ext', msg: 'ext log' })}\n`)
+      writeFileSync(join(extraLogDir, 'extra2.jsonl'), `${JSON.stringify({ ts: t1, level: 'warn', process: 'host', module: 'ext', msg: 'ext 2' })}\n`)
+      writeFileSync(join(customDir, 'big.txt'), 'x'.repeat(1_060_000)); writeFileSync(join(customDir, 'small2.txt'), 'ok')
+      const smallExtra = join(root, 'small.txt'); writeFileSync(smallExtra, 'access_token=tok123')
 
-      const extraJsonlFile = join(logSourceDir, 'custom-extra.jsonl')
-      writeFileSync(extraJsonlFile, `${JSON.stringify({ ts: nowIso, level: 'warn', process: 'host', module: 'custom', msg: 'from log source' })}\n`)
-      writeFileSync(join(logSourceDir, 'custom-extra-2.jsonl'), `${JSON.stringify({ ts: nowIso, level: 'warn', process: 'host', module: 'custom', msg: 'from log source 2' })}\n`)
-      writeFileSync(join(customDir, 'f1.txt'), 'a'.repeat(500))
-      writeFileSync(join(customDir, 'f2.txt'), 'b'.repeat(500))
-      const singleFile = join(root, 'single-extra.log')
-      writeFileSync(singleFile, 'single extra text')
+      const badEnvDir = join(root, 'bad-env'); mkdirSync(badEnvDir, { recursive: true }); writeFileSync(join(badEnvDir, 'runtime-env.json'), '{bad')
+      const sCtx = new Context()
+      const sFiber = await sCtx.plugin(DiagnosticsService, { desktopLogsDir: badEnvDir, captureStderr: true })
+      sCtx.logger('s').warn('w'); process.stderr.write('standalone-stderr\n')
+      await (await sCtx.diagnostics.collectBundle({ includeCrashes: false })).dispose(); await sFiber.dispose()
 
       const ctx = new Context()
-      ctx.provide('profileContext')
-      ctx.set('profileContext', { dir: profileDir })
-      ctx.provide('loader')
-      ctx.set('loader', {
-        entries: () => [
-          {
-            options: { id: 'throwing-disabled', name: '@deepseek-ai/throw' },
-            get disabled(): boolean { throw new Error('bad disabled') },
-            fiber: undefined,
-          },
-        ],
-      })
-      let registeredRoute: { fetch: (request: Request) => Promise<Response> } | undefined
-      ctx.provide('connection')
-      ctx.set('connection', {
-        fetch: {
-          register: (route: { fetch: (request: Request) => Promise<Response> }) => {
-            registeredRoute = route
-            return async () => { registeredRoute = undefined }
-          },
-        },
-      })
-
-      // Mount a standalone DiagnosticsService with default logsDir + captureStderr: true (no early attachment)
-      // to exercise default logsDir resolution, Cordis exporter sink, and process.stderr capture directly.
-      const standaloneCtx = new Context()
-      standaloneCtx.provide('profileContext')
-      standaloneCtx.set('profileContext', { dir: join(root, 'empty-profile') })
-      const brokenEnvDir = join(root, 'broken-desktop-env')
-      mkdirSync(brokenEnvDir, { recursive: true })
-      writeFileSync(join(brokenEnvDir, 'runtime-env.json'), '{not-valid-json')
-      const standaloneFiber = await standaloneCtx.plugin(DiagnosticsService, { desktopLogsDir: brokenEnvDir, captureStderr: true })
-      standaloneCtx.logger('standalone').warn('standalone warn')
-      process.stderr.write('standalone stderr line\n')
-      // Exercise startup logs sorting directly on standalone (no desktopLogsDir, missing .plugin-manager/logs).
-      const standaloneBundle = await standaloneCtx.diagnostics.collectBundle({ includeCrashes: true })
-      await standaloneBundle.dispose()
-      await standaloneFiber.dispose()
-
-      // Exercise installEarlyHostDiagnostics with default logsDir + captureStderr: true + double dispose.
-      const disposeEarly = installEarlyHostDiagnostics(ctx, {
-        maxFileBytes: 1024 * 1024,
-        maxTotalBytes: 2 * 1024 * 1024,
-        retentionDays: 7,
-        maxEntryChars: 4096,
-        captureStderr: true,
-      })
-      process.stderr.write('early stderr test line\n')
-
-      // Mount DiagnosticsService on a DIFFERENT logsDir so it creates its own writer while sharing exportedSns.
-      const altLogsDir = join(root, 'alt-host-logs')
-      const fiber = await ctx.plugin(DiagnosticsService, {
-        logsDir: altLogsDir,
-        desktopLogsDir,
-        captureStderr: true,
-      })
+      ctx.provide('agentDefaultModel'); ctx.set('agentDefaultModel', { currentSelection: () => ({ provider: 'newapi', model: 'deepseek-chat' }) })
+      ctx.provide('loader'); ctx.set('loader', { entries: () => [{ options: { id: 'ok', name: '@d/ok' }, disabled: false, fiber: { state: 2 } }, { options: { id: 'bad', name: '@d/bad' }, disabled: false, fiber: { state: 0 } }, { options: { id: 'off', name: '@d/off' }, disabled: true, fiber: undefined }, { options: { id: 'throw', name: '@d/throw' }, get disabled(): boolean { throw new Error('x') }, fiber: undefined }] })
+      let route: { path: string; methods: readonly string[]; fetch: (req: Request) => Promise<Response> } | undefined
+      ctx.provide('connection'); ctx.set('connection', { fetch: { register: (r: NonNullable<typeof route>) => { route = r; return async () => { route = undefined } } } })
+      const disposeEarly = installEarlyHostDiagnostics(ctx, { captureStderr: false })
+      const fiber = await ctx.plugin(DiagnosticsService, { logsDir: join(root, 'alt-logs'), desktopLogsDir: desktopDir, captureStderr: true })
       const diag = ctx.diagnostics
+      expect(diag.maskSecrets('OPENAI_API_KEY=abc code=500')).toBe('OPENAI_API_KEY=[REDACTED] code=500')
+      expect(() => diag.registerEnvironmentContributor(' ', () => ({}))).toThrow()
+      expect(() => diag.registerLogSource(' ', { dir: customDir, archiveDir: 'x' })).toThrow()
+      expect(() => diag.registerLogSource('empty', { archiveDir: 'x' })).toThrow()
 
-      // Exercise MCP status transitions, preserved transport, unseen server log, and multiple servers sorting.
-      ctx.emit('mcp/connection-status', { serverName: 'zeta', state: 'error', generation: 1, toolCount: 0, observedAt: Date.now() })
-      ctx.emit('mcp/connection-status', { serverName: 'alpha', state: 'connecting', generation: 1, toolCount: 0, observedAt: Date.now() })
-      diag.log({ level: 'info', process: 'mcp', module: 'mcp', event: 'mcp.connect.completed', msg: 'alpha up', data: { serverName: 'alpha', transport: 'stdio' } })
-      ctx.emit('mcp/connection-status', { serverName: 'alpha', state: 'connected', generation: 1, toolCount: 2, observedAt: Date.now() })
-      diag.log({ level: 'warn', process: 'mcp', module: 'mcp', event: 'mcp.stderr', msg: 'zeta warn', data: { serverName: 'zeta', transport: 'http' } })
-      diag.log({ level: 'info', process: 'mcp', module: 'mcp', event: 'mcp.other', msg: 'zeta info', data: { serverName: 'zeta' } })
-      diag.log({ level: 'info', process: 'mcp', module: 'mcp', event: 'mcp.other', msg: 'unseen server info', data: { serverName: 'gamma' } })
+      ctx.emit('mcp/connection-status', { serverName: 'zeta', state: 'error', generation: 1, toolCount: 0, observedAt: now })
+      ctx.emit('mcp/connection-status', { serverName: 'alpha', state: 'connecting', generation: 1, toolCount: 0, observedAt: now })
+      diag.log({ level: 'info', module: 'mcp', event: 'mcp.connect.completed', msg: 'up', data: { serverName: 'alpha', transport: 'stdio' } })
+      ctx.emit('mcp/connection-status', { serverName: 'alpha', state: 'connected', generation: 1, toolCount: 2, observedAt: now })
+      diag.log({ level: 'error', module: 'mcp', event: 'mcp.err', msg: 'Bearer sec99999999', data: { serverName: 'zeta', transport: 'streamable-http' } })
+      diag.log({ level: 'info', module: 'mcp', event: 'mcp.other', msg: 'info', data: { serverName: 'zeta' } })
+      diag.log({ level: 'info', module: 'mcp', event: 'mcp.other', msg: 'unseen', data: { serverName: 'gamma' } })
 
-      // Exercise nested environment merging across distinct contributors, non-object/empty returns, and replaced-id disposer.
-      const d1 = diag.registerEnvironmentContributor('tpcowork', () => ({ tpcowork: { nested: { a: 1 } } }))
-      const d2 = diag.registerEnvironmentContributor('tpcowork', () => ({ tpcowork: { nested: { b: 2 } } }))
-      d1()
-      const dMerge = diag.registerEnvironmentContributor('tpcowork-extra', () => ({ tpcowork: { nested: { c: 3 } } }))
-      const dEmpty = diag.registerEnvironmentContributor('empty', () => ({}))
-      const dNonObj = diag.registerEnvironmentContributor('non-obj', (() => []) as never)
-      const dNonErrThrow = diag.registerEnvironmentContributor('str-throw', () => { throw 'string-boom' })
+      const disposers = [
+        diag.registerEnvironmentContributor('tpcowork', () => ({ tpcowork: { hub: { env: 'prod' }, n: { a: 1 } }, model: { fallbackActive: true } })),
+        diag.registerEnvironmentContributor('tpcowork', () => ({ tpcowork: { hub: { env: 'prod' }, n: { b: 2 } }, model: { fallbackActive: true } })),
+        diag.registerEnvironmentContributor('custom', async () => ({ flag: true })), diag.registerEnvironmentContributor('empty', () => ({})),
+        diag.registerEnvironmentContributor('arr', (() => []) as never), diag.registerEnvironmentContributor('err', () => { throw new Error('boom sk-1234567890abcdef') }),
+        diag.registerEnvironmentContributor('str', () => { throw 'boom' }),
+        diag.registerLogSource('lf', { file: extraJsonl, archiveDir: 'logs', process: 'host' }), diag.registerLogSource('ldir', { file: extraLogDir, archiveDir: 'logs', process: 'host' }),
+        diag.registerLogSource('lm', { file: join(root, 'missing.jsonl'), archiveDir: 'logs', process: 'host' }), diag.registerLogSource('ld', { dir: extraLogDir, archiveDir: 'logs', process: 'host' }),
+        diag.registerLogSource('eroot', { file: smallExtra, archiveDir: '/' }), diag.registerLogSource('er', { file: smallExtra, archiveDir: 'old' }),
+        diag.registerLogSource('ed', { dir: customDir, archiveDir: 'custom' }), diag.registerLogSource('em', { file: join(root, 'missing.txt'), archiveDir: 'custom' }),
+        diag.registerLogSource('er', { file: smallExtra, archiveDir: 'dup' }),
+      ]
+      disposers[0]!(); disposers[12]!()
 
-      // Exercise logSources: archiveDir === 'logs' (file, directory-as-file, missing file, dir),
-      // custom file, root archiveDir ('/'), custom dir, and unreadable file.
-      const s1 = diag.registerLogSource('src-file', { file: extraJsonlFile, archiveDir: 'logs', process: 'host' })
-      const sDirAsFile = diag.registerLogSource('src-dir-as-file', { file: logSourceDir, archiveDir: 'logs', process: 'host' })
-      const s2 = diag.registerLogSource('src-missing', { file: join(root, 'missing.jsonl'), archiveDir: 'logs', process: 'host' })
-      const s3 = diag.registerLogSource('src-dir', { dir: logSourceDir, archiveDir: 'logs', process: 'host' })
-      const sRootArchive = diag.registerLogSource('extra-root', { file: singleFile, archiveDir: '/' })
-      const s4 = diag.registerLogSource('extra-single', { file: singleFile, archiveDir: 'single-old' })
-      const s5 = diag.registerLogSource('extra-dir', { dir: customDir, archiveDir: 'custom' })
-      const s6 = diag.registerLogSource('extra-missing', { file: join(root, 'missing-extra.txt'), archiveDir: 'custom' })
-      const sReplaced = diag.registerLogSource('extra-single', { file: singleFile, archiveDir: 'single' })
-      s4()
-
-      // Validate all POST /api/diagnostics.bundle body error cases + empty body + valid options.
-      for (const payload of [
-        '[]',
-        JSON.stringify({ maxCompressedBytes: 100 }),
-        JSON.stringify({ sessionId: 123 }),
-        JSON.stringify({ includeSession: 'yes' }),
-        JSON.stringify({ includeCrashes: 'no' }),
-      ]) {
-        const res = await registeredRoute!.fetch(new Request('http://localhost/api/diagnostics.bundle', {
-          method: 'POST',
-          body: payload,
-        }))
-        expect(res.status).toBe(400)
+      expect(route?.path).toBe(DIAGNOSTICS_BUNDLE_PATH)
+      const post = (body: string): Promise<Response> => route!.fetch(new Request('http://localhost/api/diagnostics.bundle', { method: 'POST', body }))
+      for (const body of ['{bad', '[]', '{"windowHours":-1}', '{"maxCompressedBytes":100}', JSON.stringify({ maxCompressedBytes: MAX_BUNDLE_BYTES + 1 }), '{"profile":"compact"}', '{"sessionId":1}', '{"includeSession":"y"}', '{"includeCrashes":"n"}']) {
+        const res = await post(body)
+        expect([res.status, res.headers.get('cache-control')]).toEqual([400, 'no-store'])
       }
-      const emptyOk = await registeredRoute!.fetch(new Request('http://localhost/api/diagnostics.bundle', {
-        method: 'POST',
-        body: '',
-      }))
-      expect(emptyOk.status).toBe(200)
-      await emptyOk.arrayBuffer()
+      const okRes = await post(JSON.stringify({ windowHours: 24, maxCompressedBytes: MAX_BUNDLE_BYTES, sessionId: 'no-pers', includeSession: true, includeCrashes: true }))
+      expect(okRes.status).toBe(200)
+      const zipBuf = Buffer.from(await okRes.arrayBuffer())
+      expect(createHash('sha256').update(zipBuf).digest('hex')).toBe(okRes.headers.get('x-diagnostics-sha256'))
+      const extracted = unzipSync(zipBuf)
+      const manifest = JSON.parse(strFromU8(extracted['manifest.json']!)) as DiagnosticsManifest
+      expect(manifest).toMatchObject({
+        schemaVersion: DIAGNOSTICS_SCHEMA_VERSION, redactionVersion: REDACTION_VERSION, maxBytes: MAX_BUNDLE_BYTES,
+      })
+      expect(manifest.environment).toMatchObject({ appVersion: '1.2.3', dshVersion: '0.2.1', hubEnv: 'prod', model: 'deepseek-chat', fallbackActive: true, proxyConfigured: true })
+      expect(manifest.topErrors[0]).toMatchObject({ msg: 'frequent warn', count: 3 })
+      expect(strFromU8(extracted['logs/main.jsonl']!)).not.toContain('STALE_MTIME')
+      expect(extracted['logs/mcp.jsonl']).toBeUndefined()
+      expect(strFromU8(extracted['crashes/crash-1.log']!)).toContain('TAIL_MARKER')
+      expect(strFromU8(extracted['dup/small.txt']!)).toContain('access_token=[REDACTED]')
+      expect((await post('')).status).toBe(200)
+      const run = async (o: Parameters<typeof diag.collectBundle>[0]): Promise<void> => { await (await diag.collectBundle(o)).dispose() }
+      await run({ includeSession: true, includeCrashes: false }); await run({ includeSession: true, sessionId: 'no-pers', includeCrashes: false })
 
-      const fullReq = await registeredRoute!.fetch(new Request('http://localhost/api/diagnostics.bundle', {
-        method: 'POST',
-        body: JSON.stringify({
-          windowHours: 24,
-          maxCompressedBytes: 1024 * 1024,
-          sessionId: 'missing-when-no-persistence',
-          includeSession: true,
-          includeCrashes: true,
-          profile: 'full',
-        }),
-      }))
-      expect(fullReq.status).toBe(200)
-      const fullZip = unzipSync(Buffer.from(await fullReq.arrayBuffer()))
-      const fullManifest = JSON.parse(strFromU8(fullZip['manifest.json']!)) as DiagnosticsManifest
-      expect(fullManifest.omitted.some(item => item.includes('sessionPersistence service unavailable'))).toBe(true)
-      expect(fullManifest.omitted.some(item => item.includes('truncated to fit per-file crash limit'))).toBe(true)
-      expect(fullManifest.topErrors.some(item => item.msg === 'same error' && item.count === 4)).toBe(true)
-      const envJson = JSON.parse(strFromU8(fullZip['environment.json']!)) as Record<string, unknown>
-      expect(envJson.network).toMatchObject({ httpProxy: 'configured', httpsProxy: 'configured', extraCaCerts: 'configured' })
-      expect(envJson.tpcowork).toEqual({ nested: { b: 2, c: 3 } })
-
-      // Exercise session read errors, missing session, failing lineage, missing/failing children, and session trimming under tight cap.
-      const bigEvents = Array.from({ length: 120 }, (_, i) => ({
-        seq: i + 1,
-        type: 'user/message',
-        time: 1000 + i,
-        data: { text: `event-${String(i)}-${createHash('sha256').update(`ev-${String(i)}`).digest('hex').repeat(4)}` },
-      }))
-      ctx.provide('sessionPersistence')
-      ctx.set('sessionPersistence', {
+      const [rootId, childId] = [brandString<SessionId>('root-s1'), brandString<SessionId>('child-s2')]
+      let flushed = 0
+      ctx.provide('sessions'); ctx.set('sessions', { get: (id: SessionId) => (id === rootId ? { id } : undefined), flush: async () => { flushed += 1 } })
+      ctx.provide('sessionPersistence'); ctx.set('sessionPersistence', {
         open: async (id: SessionId) => {
           const sid = String(id)
-          if (sid === 'not-found') {
-            const err = new Error('gone')
-            err.name = 'SessionPersistenceNotFoundError'
-            throw err
-          }
-          if (sid === 'boom') throw new Error('disk fail')
-          if (sid === 'boom-str') throw 'root-str-boom'
-          if (sid === 'child-missing') {
-            const err = new Error('gone')
-            err.name = 'SessionPersistenceNotFoundError'
-            throw err
-          }
-          if (sid === 'child-boom') throw 'child-err-string'
-          if (sid === 'child-boom-err') throw new Error('child-disk-err')
-          if (sid === 'header-only') {
-            return {
-              header: {
-                version: 4,
-                id,
-                createdAt: '2026-04-21T00:00:00.000Z',
-                cwd: Array.from({ length: 80 }, (_, idx) => createHash('sha256').update(`cwd-${String(idx)}`).digest('hex')).join(''),
-                isSeeded: false,
-              },
-              read: async () => ({ events: [] }),
-              close: async () => {},
-            }
-          }
-          if (sid === 'one-huge-event') {
-            return {
-              header: { version: 4, id, createdAt: '2026-04-21T00:00:00.000Z', isSeeded: false },
-              read: async () => ({
-                events: [{
-                  seq: 1,
-                  type: 'user/message',
-                  time: 1000,
-                  data: { text: Array.from({ length: 80 }, (_, idx) => createHash('sha256').update(`h-${String(idx)}`).digest('hex')).join('') },
-                }],
-              }),
-              close: async () => {},
-            }
-          }
+          if (sid === 'not-found' || sid === 'c-miss') { const e = new Error('gone'); e.name = 'SessionPersistenceNotFoundError'; throw e }
+          if (sid === 'boom' || sid === 'c-err') throw new Error('disk fail')
+          if (sid === 'boom-s' || sid === 'c-str') throw 'str-fail'
+          if (sid === 'hdr-only') return { header: { version: 4, id, createdAt: '2026-04-21T00:00:00.000Z', cwd: 'x'.repeat(2000), isSeeded: false }, read: async () => ({ events: [] }), close: async () => {} }
+          if (sid === 'big') return { header: { version: 4, id, createdAt: '2026-04-21T00:00:00.000Z', isSeeded: false, parentSession: brandString<SessionId>('p0'), origin: 'user', agentPreset: 'default' }, read: async () => ({ events: Array.from({ length: 80 }, (_, i) => ({ seq: i + 1, type: 'user/message', time: i, data: { text: `ev-${String(i)}-${'z'.repeat(160)}` } })) }), close: async () => {} }
           return {
-            header: {
-              version: 4,
-              id,
-              createdAt: '2026-04-21T00:00:00.000Z',
-              isSeeded: false,
-              parentSession: brandString<SessionId>('parent-0'),
-              origin: 'user',
-              agentPreset: 'default',
-            },
-            read: async () => ({ events: bigEvents }),
+            header: { version: 4, id, createdAt: '2026-04-21T00:00:00.000Z', cwd: '/tmp/ws', isSeeded: false },
+            read: async () => ({
+              events: id === rootId
+                ? [{ seq: 1, type: 'tool/result', time: 1, data: { out: 'curl -H "Authorization: Bearer abcdefghijk" "https://x.com/a?token=urltok123"', nested: '{"apiKey":"plain-secret","password":"hunter2"}', env: 'OPENAI_API_KEY=envsec\nGITHUB_TOKEN=ghp_1234567890abcdefghij123456\npostgres://dbu:dbp@db/x\neyJ1c2VySWQiOjEyM30.a1b2c3d4e5f6g7h8i9j0', creds: { apiKey: 'obj-key', OPENAI_API_KEY: 'obj-env' } } }, { seq: 2, type: 'assistant/message', time: 2, data: { text: 'ok code=200' } }]
+                : [{ seq: 1, type: 'user/message', time: 1, data: { text: 'Bearer childsecret123456' } }],
+            }),
             close: async () => {},
           }
         },
       })
-
-      // Collect once before sessionQuery is provided to cover sessionQuery === undefined branch.
-      const noQueryBundle = await diag.collectBundle({ includeSession: true, sessionId: 'header-only', includeCrashes: false })
-      expect(noQueryBundle.manifest.hasSession).toBe(true)
-      await noQueryBundle.dispose()
-
-      ctx.provide('sessionQuery')
-      ctx.set('sessionQuery', {
+      await run({ includeSession: true, sessionId: 'hdr-only', includeCrashes: false })
+      ctx.provide('sessionQuery'); ctx.set('sessionQuery', {
         traceSession: async (id: SessionId) => {
-          if (String(id) === 'lineage-boom') throw 'lineage failed'
-          if (String(id) === 'lineage-boom-err') throw new Error('lineage error object')
-          return {
-            session: { header: { id } },
-            descendants: [
-              { session: { header: { id: brandString<SessionId>('child-missing') } }, descendants: [] },
-              { session: { header: { id: brandString<SessionId>('child-boom') } }, descendants: [] },
-              { session: { header: { id: brandString<SessionId>('child-boom-err') } }, descendants: [] },
-              { session: { header: { id: brandString<SessionId>('') } }, descendants: [] },
-              { session: { header: { id } }, descendants: [] },
-            ],
-          }
+          if (String(id) === 'lin-s') throw 'lin-fail'
+          if (String(id) === 'lin-e') throw new Error('lin-err')
+          const desc = String(id) === 'root-s1' ? [{ session: { header: { id: childId } }, descendants: [] }] : ['c-miss', 'c-err', 'c-str', '', String(id)].map(x => ({ session: { header: { id: brandString<SessionId>(x) } }, descendants: [] }))
+          return { session: { header: { id } }, descendants: desc }
         },
       })
 
-      const notFoundBundle = await diag.collectBundle({ includeSession: true, sessionId: 'not-found', includeCrashes: false })
-      expect(notFoundBundle.manifest.omitted.some(item => item.includes('not found'))).toBe(true)
-      await notFoundBundle.dispose()
+      const sessBundle = await diag.collectBundle({ includeSession: true, sessionId: 'root-s1', includeCrashes: false, maxCompressedBytes: 50 << 20 })
+      expect([flushed, sessBundle.manifest.maxBytes]).toEqual([1, MAX_BUNDLE_BYTES])
+      const sessFiles = unzip(sessBundle.zipPath)
+      const parsedSess = sessFiles['session/session.v4.jsonl']!.trim().split('\n').map(l => JSON.parse(l) as Record<string, unknown>)
+      expect(parsedSess).toHaveLength(3)
+      expect((parsedSess[1] as { data: Record<string, unknown> }).data).toMatchObject({ out: 'curl -H "Authorization: Bearer [REDACTED]" "https://x.com/a?token=[REDACTED]"', nested: '{"apiKey":"[REDACTED]","password":"[REDACTED]"}', creds: { apiKey: '[REDACTED]', OPENAI_API_KEY: '[REDACTED]' } })
+      for (const bad of ['abcdefghijk', 'urltok123', 'plain-secret', 'hunter2', 'envsec', 'ghp_1234567890abcdefghij123456', 'dbu:dbp', 'eyJ1c2VySWQiOjEyM30', 'obj-key', 'obj-env']) expect(sessFiles['session/session.v4.jsonl']).not.toContain(bad)
+      expect(sessFiles['session/subagents/child-s2/session.v4.jsonl']).toContain('Bearer [REDACTED]')
+      await sessBundle.dispose()
 
-      const boomBundle = await diag.collectBundle({ includeSession: true, sessionId: 'boom', includeCrashes: false })
-      expect(boomBundle.manifest.omitted.some(item => item.includes('disk fail'))).toBe(true)
-      await boomBundle.dispose()
+      for (const sid of ['not-found', 'boom', 'boom-s', 'lin-s', 'lin-e']) await run({ includeSession: true, sessionId: sid, includeCrashes: false })
+      const trimSess = await diag.collectBundle({ includeSession: true, sessionId: 'big', includeCrashes: true, maxCompressedBytes: 8_000 })
+      expect(trimSess.manifest.omitted.some(o => o.includes('trimmed older events'))).toBe(true); await trimSess.dispose()
+      await run({ includeSession: true, sessionId: 'hdr-only', includeCrashes: false, maxCompressedBytes: 4_096 })
+      const tiny = await diag.collectBundle({ includeSession: true, sessionId: 'big', includeCrashes: true, maxCompressedBytes: 4_096 })
+      expect(tiny.manifest.omitted.some(o => o.includes('omitted to fit'))).toBe(true); await tiny.dispose()
 
-      const boomStrBundle = await diag.collectBundle({ includeSession: true, sessionId: 'boom-str', includeCrashes: false })
-      expect(boomStrBundle.manifest.omitted.some(item => item.includes('root-str-boom'))).toBe(true)
-      await boomStrBundle.dispose()
+      const tmpDir = join(root, 'tmp', 'diagnostics')
+      const [staleZip, freshZip] = [join(tmpDir, 'diag-00000000-0000-4000-8000-000000000001.zip'), join(tmpDir, 'diag-00000000-0000-4000-8000-000000000002.zip')]
+      writeFileSync(staleZip, 's'); writeFileSync(freshZip, 'f')
+      utimesSync(staleZip, new Date(Date.now() - 7_200_000), new Date(Date.now() - 7_200_000))
+      await pruneStaleDiagnosticBundles(tmpDir, 3_600_000)
+      expect([existsSync(staleZip), existsSync(freshZip)]).toEqual([false, true])
 
-      const lineageBoomBundle = await diag.collectBundle({ includeSession: true, sessionId: 'lineage-boom', includeCrashes: false })
-      expect(lineageBoomBundle.manifest.omitted.some(item => item.includes('lineage lookup failed'))).toBe(true)
-      await lineageBoomBundle.dispose()
-
-      const lineageBoomErrBundle = await diag.collectBundle({ includeSession: true, sessionId: 'lineage-boom-err', includeCrashes: false })
-      expect(lineageBoomErrBundle.manifest.omitted.some(item => item.includes('lineage error object'))).toBe(true)
-      await lineageBoomErrBundle.dispose()
-
-      // Tight budget forces trimSessionEntryToBudget (partial trim, 0-body trim, header-only trim) and omits extra entries.
-      const trimmedBundle = await diag.collectBundle({
-        includeSession: true,
-        sessionId: 'big-session',
-        includeCrashes: false,
-        maxCompressedBytes: 9_000,
-      })
-      expect(trimmedBundle.manifest.omitted.some(item => item.includes('trimmed older events'))).toBe(true)
-      await trimmedBundle.dispose()
-
-      // Single huge event that cannot fit leaves only the header line (best === 0 branch).
-      const headerOnlyTrim = await diag.collectBundle({
-        includeSession: true,
-        sessionId: 'one-huge-event',
-        includeCrashes: false,
-        maxCompressedBytes: 5_000,
-      })
-      expect(headerOnlyTrim.manifest.hasSession).toBe(true)
-      await headerOnlyTrim.dispose()
-
-      // Header-only session with long cwd hits lines.length <= 1 branch inside trimSessionEntryToBudget.
-      const noBodyTrim = await diag.collectBundle({
-        includeSession: true,
-        sessionId: 'header-only',
-        includeCrashes: false,
-        maxCompressedBytes: 4_800,
-      })
-      expect(noBodyTrim.manifest.hasSession).toBe(true)
-      await noBodyTrim.dispose()
-
-      // Ultra-tight budget forces omitting session entries completely to preserve P0.
-      const tinyBundle = await diag.collectBundle({
-        includeSession: true,
-        sessionId: 'big-session',
-        includeCrashes: false,
-        maxCompressedBytes: 1_000,
-      })
-      expect(tinyBundle.manifest.omitted.some(item => item.includes('omitted to preserve P0'))).toBe(true)
-      await tinyBundle.dispose()
-
-      // Force POST /api/diagnostics.bundle 500 error path when collectBundle throws.
-      const originalCollect = diag.collectBundle.bind(diag)
-      diag.collectBundle = async () => { throw new Error('forced collect error') }
-      const errRes = await registeredRoute!.fetch(new Request('http://localhost/api/diagnostics.bundle', {
-        method: 'POST',
-        body: '{}',
-      }))
-      expect(errRes.status).toBe(500)
-      diag.collectBundle = originalCollect
-
-      d2()
-      dMerge()
-      dEmpty()
-      dNonObj()
-      dNonErrThrow()
-      s1()
-      sDirAsFile()
-      s2()
-      s3()
-      sRootArchive()
-      s5()
-      s6()
-      sReplaced()
-      await fiber.dispose()
-      disposeEarly()
-      disposeEarly()
+      const orig = diag.collectBundle.bind(diag)
+      diag.collectBundle = async () => { throw new Error('forced') }
+      expect((await post('{}')).status).toBe(500)
+      diag.collectBundle = orig; for (const fn of disposers) fn(); await fiber.dispose(); disposeEarly()
     } finally {
-      if (prevDshHome === undefined) delete process.env.DSH_HOME
-      else process.env.DSH_HOME = prevDshHome
-      if (prevHttpProxy === undefined) delete process.env.HTTP_PROXY
-      else process.env.HTTP_PROXY = prevHttpProxy
-      if (prevHttpsProxy === undefined) delete process.env.HTTPS_PROXY
-      else process.env.HTTPS_PROXY = prevHttpsProxy
-      if (prevCa === undefined) delete process.env.NODE_EXTRA_CA_CERTS
-      else process.env.NODE_EXTRA_CA_CERTS = prevCa
+      for (const [k, v] of prevEnv) { if (v === undefined) Reflect.deleteProperty(process.env, k); else process.env[k] = v }
     }
   })
 })
