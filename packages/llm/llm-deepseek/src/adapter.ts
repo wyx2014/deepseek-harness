@@ -1,6 +1,6 @@
 /** Direct Messages transport with one cancellable lifecycle per model request. */
 
-import { attributionHeaders, extractLlmRequestId, LlmAdapter, LlmError, sanitizeLlmEndpointUrl } from '@deepseek-ai/dsh-llm'
+import { attributionHeaders, extractLlmRequestId, LlmAdapter, LlmError, sanitizeLlmEndpointUrl, sanitizeLlmErrorBody } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, ImageAttachmentAccessResolver, PreparedAdapterCall, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { DeepSeekLlmApiJson } from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
 import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
@@ -18,7 +18,12 @@ import { providerError, providerErrorDetail } from './transport.ts'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { resolveRequestImageTarget } from './request-pricing.ts'
 
-interface DeepSeekWireObservation { httpStatus?: number; requestId?: string | undefined; ttfbMs?: number; errorBodySnippet?: string }
+interface DeepSeekWireObservation {
+  httpStatus?: number | undefined
+  requestId?: string | undefined
+  ttfbMs?: number | undefined
+  errorBodySnippet?: string | undefined
+}
 
 /** DeepSeek provider using Messages content and native thinking replay. */
 export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapter {
@@ -69,26 +74,12 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
     const signal = options.signal === undefined ? consumer.signal : AbortSignal.any([consumer.signal, options.signal])
     using watchdog = idleWatchdog(signal, connection.streamIdleTimeoutMs, 'MESSAGES_IDLE')
     const [startedAt, sessionId] = [Date.now(), options.sessionId === undefined ? undefined : String(options.sessionId)]
-    const [baseURL, wire]: [string | undefined, DeepSeekWireObservation] = [sanitizeLlmEndpointUrl(connection.baseURL), {}]
-    const iterator = this.request(options, connection, watchdog.signal, () => { watchdog.pulse() }, startedAt, baseURL, wire)
-    const diagData = (): Record<string, unknown> => ({
-      provider: options.provider, model: options.model, baseURL,
-      ...options.purpose === undefined ? {} : { purpose: options.purpose },
-      ...wire.httpStatus === undefined ? {} : { httpStatus: wire.httpStatus },
-      ...wire.ttfbMs === undefined ? {} : { ttfbMs: wire.ttfbMs },
-      ...wire.errorBodySnippet === undefined ? {} : { errorBodySnippet: wire.errorBodySnippet },
-    })
-    const emit = (level: 'info' | 'warn' | 'error', event: string, msg: string, extra?: Record<string, unknown>, error?: unknown): void => {
-      this.dependencies.onDiagnostic?.({
-        level, event, msg, durationMs: Math.max(0, Date.now() - startedAt),
-        ...sessionId === undefined ? {} : { sessionId }, ...wire.requestId === undefined ? {} : { requestId: wire.requestId },
-        data: { ...diagData(), ...extra }, ...error === undefined ? {} : { error },
-      })
-    }
+    const wire: DeepSeekWireObservation = {}
+    const iterator = this.request(options, connection, watchdog.signal, () => { watchdog.pulse() }, startedAt, wire)
     try {
       while (true) {
         const next = await watchdog.next(iterator)
-        if (next.done) { emit('info', 'llm.request.completed', `DeepSeek request completed (${options.provider}/${options.model})`); return }
+        if (next.done) return
         yield next.value
       }
     } catch (error) {
@@ -97,7 +88,23 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
         ? new LlmError('DeepSeek Messages stream idle timeout', 'TIMEOUT', { cause: error })
         : options.signal?.aborted ? new LlmError('DeepSeek Messages request aborted', 'ABORTED', { cause: error })
           : error instanceof LlmError ? error : new LlmError('DeepSeek Messages transport failed', 'TRANSPORT', { cause: error })
-      emit(isAborted ? 'warn' : 'error', isAborted ? 'llm.request.aborted' : 'llm.request.failed', `DeepSeek request ${isAborted ? 'aborted' : 'failed'} (${options.provider}/${options.model}): ${mapped.message}`, { failureCode: mapped.code }, mapped)
+      this.dependencies.onDiagnostic?.({
+        level: isAborted ? 'warn' : 'error',
+        event: isAborted ? 'llm.request.aborted' : 'llm.request.failed',
+        msg: `DeepSeek request ${isAborted ? 'aborted' : 'failed'} (${options.provider}/${options.model}): ${mapped.message}`,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        ...sessionId === undefined ? {} : { sessionId },
+        ...wire.requestId === undefined ? {} : { requestId: wire.requestId },
+        data: {
+          provider: options.provider, model: options.model, baseURL: sanitizeLlmEndpointUrl(connection.baseURL),
+          failureCode: mapped.code,
+          ...options.purpose === undefined ? {} : { purpose: options.purpose },
+          ...wire.httpStatus === undefined ? {} : { httpStatus: wire.httpStatus },
+          ...wire.ttfbMs === undefined ? {} : { ttfbMs: wire.ttfbMs },
+          ...wire.errorBodySnippet === undefined ? {} : { errorBodySnippet: wire.errorBodySnippet },
+        },
+        error: mapped,
+      })
       throw mapped
     } finally {
       consumer.abort()
@@ -115,7 +122,6 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
     signal: AbortSignal,
     activity: () => void,
     startedAt: number,
-    baseURL: string | undefined,
     wire: DeepSeekWireObservation,
   ): AsyncGenerator<StreamChunk> {
     signal.throwIfAborted()
@@ -162,14 +168,7 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
             ? [MESSAGES_TOOL_CHANGES_BETA]
             : [],
         ]
-        this.dependencies.onDiagnostic?.({
-          level: 'info', event: 'llm.request.start', msg: `DeepSeek request started (${options.provider}/${options.model})`,
-          ...options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },
-          data: {
-            provider: options.provider, model: options.model, baseURL,
-            ...options.purpose === undefined ? {} : { purpose: options.purpose },
-          },
-        })
+        Object.assign(wire, { httpStatus: undefined, requestId: undefined, ttfbMs: undefined, errorBodySnippet: undefined })
         const response = await fetch(`${messagesApiRoot(connection.baseURL)}/messages`, {
           method: 'POST', signal, body: extensions.payload, redirect: 'error',
           headers: {
@@ -188,10 +187,10 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
         wire.requestId = extractLlmRequestId(response.headers)
         if (!response.ok) {
           const text = await response.text()
-          if (text.length > 0) wire.errorBodySnippet = text.length > 1024 ? `${text.slice(0, 1024)}...[truncated]` : text
           let raw: unknown
           try { raw = JSON.parse(text) } catch (_nonJsonGatewayError) {
             // HTTP status is authoritative when a gateway does not return JSON.
+            wire.errorBodySnippet = sanitizeLlmErrorBody(text)
           }
           const detail = providerErrorDetail(raw)
           if (await files.retry(detail)) continue

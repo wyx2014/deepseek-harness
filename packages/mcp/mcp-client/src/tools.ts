@@ -14,7 +14,7 @@
 
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { specTypeSchemas, type Client, type ImageContent } from '@modelcontextprotocol/client'
+import { SdkError, SdkErrorCode, specTypeSchemas, type Client, type ImageContent } from '@modelcontextprotocol/client'
 import type { Context } from '@deepseek-ai/cordis'
 import { isImageAdmissionError } from '@deepseek-ai/dsh-attachment'
 import type { AttachmentStore, ImageAttachmentRef, ImageMediaType, SaveImageAttachment } from '@deepseek-ai/dsh-attachment'
@@ -32,12 +32,8 @@ export interface ToolBridgeOptions {
   toolCallTimeoutMs: number
   /** Host transport errors may include a credential-bearing URL. */
   redactError?: (error: unknown) => string
-  /** Optional structured error scrubber preserving stack and cause for MCP diagnostic logs. */
-  redactDiagnosticError?: (error: unknown) => Error
-}
-
-const logMcpTool = (ctx: Context, entry: Record<string, unknown>): void => {
-  (ctx.get('diagnostics') as { log(record: Record<string, unknown>): void } | undefined)?.log({ module: 'mcp', ...entry })
+  /** Optional structured error scrubber returning a JSON-serializable record for MCP logs. */
+  redactDiagnosticError?: (error: unknown) => object
 }
 
 /** State for one sync generation: the current set of disposers keyed by public name. */
@@ -131,9 +127,12 @@ export async function syncTools(
   if (client.getServerCapabilities()?.tools !== undefined) {
     try {
       response = await client.listTools(undefined, { cacheMode: 'refresh' })
-      logMcpTool(ctx, { level: 'info', event: 'mcp.tools.list.completed', msg: `MCP server "${opts.serverName}" listed ${String(response.tools.length)} tool(s)`, durationMs: Math.max(0, Date.now() - listStartedAt), data: { serverName: opts.serverName, toolCount: response.tools.length } })
     } catch (error: unknown) {
-      logMcpTool(ctx, { level: 'error', event: 'mcp.tools.list.failed', msg: `MCP server "${opts.serverName}" tools/list failed`, durationMs: Math.max(0, Date.now() - listStartedAt), data: { serverName: opts.serverName }, error: opts.redactDiagnosticError ? opts.redactDiagnosticError(error) : error })
+      const durationMs = Math.max(0, Date.now() - listStartedAt)
+      const detail = opts.redactDiagnosticError ? opts.redactDiagnosticError(error) : { message: String(error) }
+      ctx.logger.warn(`mcp-client(${opts.serverName}): tools/list failed after ${String(durationMs)}ms %o`, {
+        serverName: opts.serverName, durationMs, error: detail,
+      })
       throw error
     }
   }
@@ -152,17 +151,24 @@ export async function syncTools(
       outputSchema: tool.outputSchema,
       taskRequired: tool.execution?.taskSupport === 'required',
       call: async (args, execution) => {
-        const [callStartedAt, sid] = [Date.now(), execution.agent === undefined ? undefined : String(execution.agent.id)]
-        const base = { ...sid === undefined ? {} : { sessionId: sid }, durationMs: Math.max(0, Date.now() - callStartedAt) }
+        const callStartedAt = Date.now()
         try {
-          const result = await client.callTool(
+          return await client.callTool(
             { name: tool.name, arguments: args },
             { signal: execution.signal, timeout: opts.toolCallTimeoutMs, toolDefinition: tool },
           )
-          logMcpTool(ctx, { level: 'info', event: 'mcp.tools.call.completed', msg: `MCP tool "${opts.serverName}/${tool.name}" completed`, ...base, durationMs: Math.max(0, Date.now() - callStartedAt), data: { serverName: opts.serverName, toolName: tool.name, publicName } })
-          return result
         } catch (error: unknown) {
-          logMcpTool(ctx, { level: 'error', event: 'mcp.tools.call.failed', msg: `MCP tool "${opts.serverName}/${tool.name}" failed`, ...base, durationMs: Math.max(0, Date.now() - callStartedAt), data: { serverName: opts.serverName, toolName: tool.name, publicName, aborted: execution.signal.aborted }, error: opts.redactDiagnosticError ? opts.redactDiagnosticError(error) : error })
+          const durationMs = Math.max(0, Date.now() - callStartedAt)
+          const timedOut = SdkError.isInstance(error) && error.code === SdkErrorCode.RequestTimeout
+          ctx.logger[execution.signal.aborted ? 'warn' : 'error'](
+            `mcp-client(${opts.serverName}): tools/call "${tool.name}" ${timedOut ? 'timed out' : 'failed'} after ${String(durationMs)}ms %o`,
+            {
+              serverName: opts.serverName, toolName: tool.name, publicName, durationMs, timeoutMs: opts.toolCallTimeoutMs,
+              timedOut, aborted: execution.signal.aborted,
+              ...execution.agent === undefined ? {} : { sessionId: String(execution.agent.id) },
+              error: opts.redactDiagnosticError ? opts.redactDiagnosticError(error) : { message: String(error) },
+            },
+          )
           throw opts.redactError ? new Error(opts.redactError(error)) : error
         }
       },

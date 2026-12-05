@@ -118,7 +118,7 @@ export interface PiAiAdapterOptions {
    * conversion because its stored replay state is unusable by this build.
    */
   onReplayDegrade?: (detail: { provider: string; model: string; reason: string }) => void
-  /** Observe structured request and stream diagnostics when a diagnostics collector is active. */
+  /** Observe failed or aborted request diagnostics. */
   onDiagnostic?: (event: LlmDiagnosticEvent) => void
 }
 
@@ -448,7 +448,7 @@ export class PiAiAdapter extends LlmAdapter {
       ...obs.ttfbMs === undefined ? {} : { ttfbMs: obs.ttfbMs },
       ...obs.errorBodySnippet === undefined ? {} : { errorBodySnippet: obs.errorBodySnippet },
     })
-    const emitDiag = (level: 'info' | 'warn' | 'error', event: string, msg: string, extra?: Record<string, unknown>, error?: unknown): void => {
+    const emitDiag = (level: 'warn' | 'error', event: string, msg: string, extra?: Record<string, unknown>, error?: unknown): void => {
       this.config.onDiagnostic?.({
         level, event, msg, durationMs: Math.max(0, Date.now() - startedAt),
         ...sessionId === undefined ? {} : { sessionId }, ...obs.requestId === undefined ? {} : { requestId: obs.requestId },
@@ -479,7 +479,6 @@ export class PiAiAdapter extends LlmAdapter {
             maxBytes: profile.requestImageMaxBytes,
           },
         }, onReplayDegrade)
-      this.config.onDiagnostic?.({ level: 'info', event: 'llm.request.start', msg: `LLM request started (${options.provider}/${options.model})`, ...sessionId === undefined ? {} : { sessionId }, data: wireData() })
       const events = snapshot.models.streamSimple(model, context, {
         ...profileOptions(profile, reasoning, apiKey),
         ...options.temperature === undefined ? {} : { temperature: options.temperature },
@@ -508,7 +507,6 @@ export class PiAiAdapter extends LlmAdapter {
             const r = result.value.reason
             if (r.kind === 'error') emitDiag('error', 'llm.request.failed', `LLM request failed (${options.provider}/${options.model}): ${r.failure.message}`, { failureCode: r.failure.code }, obs.transportError ?? new Error(r.failure.message))
             else if (r.kind === 'aborted') emitDiag('warn', 'llm.request.aborted', `LLM request aborted (${options.provider}/${options.model}): ${r.failure.message}`, { failureCode: r.failure.code })
-            else emitDiag('info', 'llm.request.completed', `LLM request completed (${options.provider}/${options.model})`, { finishReason: r.kind })
           }
           yield result.value
         }

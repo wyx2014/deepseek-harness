@@ -259,8 +259,6 @@ export interface RunProfileOptions {
   args: readonly string[]
   /** Application-owned package runtime, scoped to plugin package operations. */
   packageManager?: ProfileContext['packageManager']
-  /** Optional host preparation hook executed before any config-tree entry mounts. */
-  prepare?: (ctx: Context) => Promise<void> | void
 }
 
 /**
@@ -338,7 +336,6 @@ export async function runProfile(options: RunProfileOptions): Promise<{ ctx: Con
         exit: code => void shutdown.shutdown(code),
         ready: appReady.service,
       })
-      await options.prepare?.(hostCtx)
     })
     app.current = ctx
     if (!signalShutdown.signal.aborted

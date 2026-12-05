@@ -1544,47 +1544,6 @@ export interface Config {
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-hooks-codex -->
 
-<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-host-diagnostics -->
-<a id="deepseek-aidsh-host-diagnostics"></a>
-
-## `@deepseek-ai/dsh-host-diagnostics`
-
-- `source`: [`packages/host/diagnostics/src/index.ts:41`](../packages/host/diagnostics/src/index.ts)
-
-```ts config-catalog
-/** Configuration accepted by {@link DiagnosticsService}. */
-export interface DiagnosticsConfig {
-  /** Directory for Host rolling JSONL logs. */
-  readonly logsDir?: string
-  /** Temporary directory for generated diagnostic ZIP archives. */
-  readonly tmpDir?: string
-  /** Optional Electron Desktop logs directory. */
-  readonly desktopLogsDir?: string
-  /** Single-file byte cap before rotating a daily JSONL file. */
-  readonly maxFileBytes?: number
-  /** Aggregate disk budget across managed Host JSONL files. */
-  readonly maxTotalBytes?: number
-  /** Days to retain managed JSONL and crash logs. */
-  readonly retentionDays?: number
-  /** Per-field UTF-16 code-point limit before truncation. */
-  readonly maxEntryChars?: number
-  /** Cordis logger verbosity (`warn` captures ERROR/INFO/WARN; `debug` adds DEBUG). */
-  readonly loggerLevel?: CordisExporterLevel
-  /** Capture Host `process.stderr` lines into rate-limited `info` records. */
-  readonly captureStderr?: boolean
-  /** Default compressed ZIP budget for diagnostic bundles (clamped to 10 MiB). */
-  readonly maxCompressedBytes?: number
-  /** Maximum number of crash logs included per bundle. */
-  readonly maxCrashFiles?: number
-  /** Age ceiling in milliseconds before stale temporary bundles are pruned. */
-  readonly tmpTtlMs?: number
-}
-
-/** Numeric Cordis level ceiling for FileExporter (`warn` = 2 covers ERROR/INFO/WARN; `debug` = 3 adds DEBUG). */
-export type CordisExporterLevel = 'warn' | 'debug'
-```
-<!-- END GENERATED config-catalog:@deepseek-ai/dsh-host-diagnostics -->
-
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-host-directory-picker-browse -->
 <a id="deepseek-aidsh-host-directory-picker-browse"></a>
 

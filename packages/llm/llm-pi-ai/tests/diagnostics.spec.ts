@@ -23,7 +23,7 @@ async function* yieldEvents(events: readonly AssistantMessageEvent[]): AsyncGene
 }
 
 describe('llm-pi-ai diagnostics', () => {
-  it('wraps fetch streams, resets observation across SDK retries, and emits PiAiAdapter diagnostics', async () => {
+  it('wraps fetch streams, redacts error bodies, resets on retries, and emits failure/abort diagnostics', async () => {
     expect([supportsDiagnosticFetch('openai-completions'), supportsDiagnosticFetch('google-generative-ai')]).toEqual([true, false])
     const obsOk: PiAiWireObservation = {}
     const okRes = await createDiagnosticFetch(obsOk, Date.now(), async () => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('hi')); c.close() } }), { status: 200, headers: { 'x-request-id': 'req-ok' } }))('https://x/v1')
@@ -37,10 +37,11 @@ describe('llm-pi-ai diagnostics', () => {
     await cRes.body!.cancel('done'); expect(cancelled).toBe(true)
     const obsLong: PiAiWireObservation = {}; const obsEmpty: PiAiWireObservation = {}
     const obsClone: PiAiWireObservation = {}; const obsThrow: PiAiWireObservation = {}
-    await createDiagnosticFetch(obsLong, Date.now(), async () => new Response('e'.repeat(1200), { status: 502 }))('https://x/v1')
+    await createDiagnosticFetch(obsLong, Date.now(), async () => new Response(`<html>Bearer secretToken12345 ${'e'.repeat(600)}</html>`, { status: 502 }))('https://x/v1')
     await createDiagnosticFetch(obsEmpty, Date.now(), async () => new Response('', { status: 500 }))('https://x/v1')
     await createDiagnosticFetch(obsClone, Date.now(), async () => { const r = new Response('b', { status: 503 }); r.clone = () => { throw new Error('clone') }; return r })('https://x/v1')
     await expect(createDiagnosticFetch(obsThrow, Date.now(), async () => { throw new Error('ECONNREFUSED') })('https://x/v1')).rejects.toThrow('ECONNREFUSED')
+    expect(obsLong.errorBodySnippet).toContain('[REDACTED]')
     expect([obsLong.errorBodySnippet?.endsWith('...[truncated]'), obsEmpty.errorBodySnippet, obsClone.httpStatus, obsThrow.transportError instanceof Error]).toEqual([true, undefined, 503, true])
 
     const retryObs: PiAiWireObservation = {}
@@ -60,9 +61,9 @@ describe('llm-pi-ai diagnostics', () => {
     }
 
     await runCase(() => new Response(null, { status: 204, headers: { 'x-request-id': 'req-done' } }), [{ type: 'done', reason: 'stop', message: sampleMsg() }])
-    expect(rec.some(ev => ev.event === 'llm.request.completed' && ev.requestId === 'req-done' && ev.sessionId === 'sess-pi-1')).toBe(true)
+    expect(rec).toHaveLength(0)
     await runCase(() => new Response('bad gw', { status: 502, headers: { 'x-request-id': 'req-err' } }), [{ type: 'error', reason: 'error', error: sampleMsg({ stopReason: 'error', errorMessage: 'HTTP 502' }) }])
-    expect(rec.some(ev => ev.event === 'llm.request.failed' && ev.requestId === 'req-err' && ev.data?.httpStatus === 502)).toBe(true)
+    expect(rec.some(ev => ev.event === 'llm.request.failed' && ev.requestId === 'req-err' && ev.sessionId === 'sess-pi-1' && ev.data?.httpStatus === 502)).toBe(true)
     await runCase(() => new Response(null, { status: 204, headers: { 'x-request-id': 'req-ab' } }), [{ type: 'error', reason: 'aborted', error: sampleMsg({ stopReason: 'aborted', errorMessage: 'cancelled' }) }])
     expect(rec.some(ev => ev.event === 'llm.request.aborted' && ev.requestId === 'req-ab')).toBe(true)
     await expect(runCase(() => new Response(null, { status: 204, headers: { 'x-request-id': 'req-th' } }), [])).rejects.toThrow('ended without done/error')

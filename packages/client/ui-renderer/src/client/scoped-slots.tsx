@@ -402,26 +402,6 @@ function sessionGenerationKeyOf(binding: ScopedStandardSourceBinding): number {
  * only shows until that re-render lands (permanently once the cell is dry —
  * the outlet then owns the crash face).
  */
-function reportBoundaryCrash(kind: 'slot' | 'factory', key: string, error: unknown): void {
-  const desktop = (globalThis as {
-    readonly dshDesktop?: { readonly diagnostics?: { readonly logRendererEvent?: (p: Record<string, unknown>) => void } }
-  }).dshDesktop
-  const send = desktop?.diagnostics?.logRendererEvent
-  if (typeof send !== 'function') return
-  try {
-    let errPayload: Record<string, unknown>
-    if (error instanceof Error) errPayload = { name: error.name, message: error.message, stack: error.stack }
-    else {
-      let serialized = '[unserializable]'
-      try { serialized = typeof error === 'string' ? error : JSON.stringify(error) } catch (_c) { /* fallback */ }
-      errPayload = { message: serialized }
-    }
-    send(kind === 'slot'
-      ? { level: 'error', module: 'ui', event: 'renderer.slot-error-boundary', msg: `Slot entry crashed in '${key}'`, data: { slotKey: key }, error: errPayload }
-      : { level: 'error', module: 'ui', event: 'renderer.factory-error-boundary', msg: `Slot factory occurrence crashed in '${key}'`, data: { factoryName: key }, error: errPayload })
-  } catch (_ipcSendFailed) { /* Diagnostic forwarding must never mask React boundary recovery. */ }
-}
-
 class SlotErrorBoundary extends Component<
   { slotKey: string; anchor?: SlotAnchorTag; onEntryError: (error: unknown) => void; children: ReactNode }, { failed: boolean }
 > {
@@ -432,7 +412,6 @@ class SlotErrorBoundary extends Component<
   }
   override componentDidCatch(error: unknown): void {
     console.error(`slot entry crashed in '${this.props.slotKey}':`, error)
-    reportBoundaryCrash('slot', this.props.slotKey, error)
     this.props.onEntryError(error)
   }
   override render(): ReactNode {
@@ -454,7 +433,6 @@ class FactoryErrorBoundary extends Component<
   }
   override componentDidCatch(error: unknown): void {
     console.error(`slot factory occurrence crashed in '${this.props.name}':`, error)
-    reportBoundaryCrash('factory', this.props.name, error)
     this.props.onEntryError(error)
   }
   override render(): ReactNode {

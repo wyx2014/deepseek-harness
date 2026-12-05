@@ -160,52 +160,6 @@ Types: [Principal](typert.md)
 
 Source: [`packages/client/connection/src/rpc.ts`](../../packages/client/connection/src/rpc.ts)
 
-<a id="ctxdiagnostics--diagnosticsservice"></a>
-
-### `ctx.diagnostics` — `DiagnosticsService`
-
-Host Cordis service (`ctx.diagnostics`) owning rolling JSONL logs and single-tier 10 MiB ZIP export.
-
-```ts cordis-catalog
-/**
- * Append one structured diagnostic log entry to `host-YYYY-MM-DD.jsonl`.
- * @param entry - Structured log input.
- */
-log(entry: DiagnosticLogInput): void
-
-/**
- * Apply redactionVersion 2 rules to arbitrary text.
- * @param text - Raw input string.
- * @returns Redacted string.
- */
-maskSecrets(text: string): string
-
-/**
- * Register an environment contributor merged into `environment.json`.
- * @param id - Contributor id.
- * @param contributor - Sync/async callback.
- * @returns Disposer.
- */
-registerEnvironmentContributor(id: string, contributor: DiagnosticsEnvironmentContributor): () => void
-
-/**
- * Register an extra log source for diagnostic bundles.
- * @param id - Source id.
- * @param source - Directory or file definition.
- * @returns Disposer.
- */
-registerLogSource(id: string, source: DiagnosticLogSource): () => void
-
-/**
- * Collect a single-tier 10 MiB schema v2 diagnostic ZIP archive (single-flight).
- * @param options - Optional window, size cap, session, and crash flags.
- * @returns Bundle handle.
- */
-async collectBundle(options: DiagnosticsBundleOptions = {}): Promise<DiagnosticsBundleResult>
-```
-
-Source: [`packages/host/diagnostics/src/index.ts`](../../packages/host/diagnostics/src/index.ts)
-
 <a id="ctxwebapp--webapp"></a>
 
 ### `ctx.webApp` — `WebApp`

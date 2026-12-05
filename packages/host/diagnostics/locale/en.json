@@ -1,6 +1,0 @@
-{
-  "meta": {
-    "title": "Diagnostics",
-    "description": "Local rolling JSONL logs, secret redaction, and user-initiated diagnostic ZIP bundle export."
-  }
-}

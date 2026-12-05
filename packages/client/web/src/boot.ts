@@ -19,44 +19,6 @@ import './base.css'
 /** Module transport hook replaced by jsdom tests. */
 export type BootSeams = Pick<ClientModuleCreateOptions, 'loadBundle'>
 
-const safeFaultText = (v: unknown): string => {
-  if (typeof v === 'string') return v
-  try { return JSON.stringify(v) } catch (_unserializable) { return '[unserializable]' }
-}
-
-function emitRendererFault(event: string, msg: string, error?: unknown, data?: Record<string, unknown>): void {
-  const desktop = (globalThis as {
-    readonly dshDesktop?: { readonly diagnostics?: { readonly logRendererEvent?: (e: Record<string, unknown>) => void } }
-  }).dshDesktop
-  const dispatch = desktop?.diagnostics?.logRendererEvent
-  if (typeof dispatch !== 'function') return
-  try {
-    const errObj = error instanceof Error
-      ? { name: error.name, message: error.message, ...error.stack === undefined ? {} : { stack: error.stack } }
-      : error === undefined ? undefined : { message: safeFaultText(error) }
-    dispatch({
-      level: 'error', module: 'ui', event, msg,
-      ...data === undefined ? {} : { data }, ...errObj === undefined ? {} : { error: errObj },
-    })
-  } catch (_ipcSendFailed) { /* Diagnostic forwarding must never disrupt browser runtime. */ }
-}
-
-function installGlobalRendererErrorCapture(win: Window | null | undefined): () => void {
-  if (win === null || win === undefined) return () => {}
-  const onError = (ev: ErrorEvent): void => {
-    const detail = ev.error instanceof Error ? ev.error : undefined
-    emitRendererFault('renderer.onerror', ev.message || detail?.message || 'Uncaught renderer error', detail ?? ev.error, {
-      ...ev.filename ? { filename: ev.filename } : {}, ...ev.lineno ? { lineno: ev.lineno } : {}, ...ev.colno ? { colno: ev.colno } : {},
-    })
-  }
-  const onRejection = (ev: PromiseRejectionEvent): void => {
-    const r: unknown = ev.reason
-    emitRendererFault('renderer.unhandledrejection', `Unhandled promise rejection: ${r instanceof Error ? r.message : safeFaultText(r)}`, r)
-  }
-  win.addEventListener('error', onError); win.addEventListener('unhandledrejection', onRejection)
-  return () => { win.removeEventListener('error', onError); win.removeEventListener('unhandledrejection', onRejection) }
-}
-
 /** Browser boot entry consumed by `apps/web`. */
 export class AppWebEntry {
   private readonly container: HTMLElement
@@ -64,7 +26,6 @@ export class AppWebEntry {
   private readonly page: BootPage
   private ctx: Context | undefined
   private stopDragRecall: (() => void) | undefined
-  private stopErrorCapture: (() => void) | undefined
   private modules!: ClientModuleSystem
   private manifest!: BootManifest
 
@@ -87,8 +48,6 @@ export class AppWebEntry {
    * @returns Resolves after application mount or failure reporting.
    */
   async run(onFailure?: (reason: unknown) => void): Promise<void> {
-    this.stopErrorCapture?.()
-    this.stopErrorCapture = installGlobalRendererErrorCapture(this.container.ownerDocument.defaultView)
     try {
       // Boot-readiness gate: whichever bootstrap applies the injection table
       // settles this deferred once every row has taken effect — the served
@@ -146,8 +105,6 @@ export class AppWebEntry {
 
   /** Dispose the client plugin tree and whichever page owns the mount point. */
   async dispose(): Promise<void> {
-    this.stopErrorCapture?.()
-    this.stopErrorCapture = undefined
     this.stopDragRecall?.()
     this.stopDragRecall = undefined
     const ctx = this.ctx

@@ -295,29 +295,3 @@ it('draws the shared boot page before Host injections and resumes without replac
     vi.unstubAllGlobals()
   }
 })
-
-it('forwards window error and unhandledrejection faults to Electron diagnostics safely', async () => {
-  vi.spyOn(console, 'error').mockImplementation(() => {})
-  const [container, sent]: [HTMLDivElement, Array<Record<string, unknown>>] = [document.createElement('div'), []]
-  document.body.append(container)
-  vi.stubGlobal('dshDesktop', { diagnostics: { logRendererEvent: (e: Record<string, unknown>) => sent.push(e) } })
-  const entry = new AppWebEntry(container)
-  try {
-    await entry.run(() => {})
-    const stackless = new Error('no-stack'); delete (stackless as { stack?: string }).stack
-    const circular: Record<string, unknown> = {}; circular.self = circular
-    for (const init of [{ message: 'Script boom', error: new Error('boom'), filename: 'app.js', lineno: 10, colno: 5 }, { error: stackless }, { error: circular }, { error: 42n }, {}]) {
-      window.dispatchEvent(new ErrorEvent('error', init))
-    }
-    window.dispatchEvent(Object.assign(new Event('unhandledrejection'), { reason: new Error('async fail') }))
-    window.dispatchEvent(Object.assign(new Event('unhandledrejection'), { reason: 'plain rejection' }))
-    vi.stubGlobal('dshDesktop', { diagnostics: { logRendererEvent: () => { throw new Error('ipc down') } } })
-    window.dispatchEvent(new ErrorEvent('error', { message: 'ignored' }))
-    await entry.run(() => {})
-    const detached = new AppWebEntry(document.implementation.createHTMLDocument().createElement('div'))
-    await detached.run(() => {}); await detached.dispose()
-    expect(sent.some(e => e.event === 'renderer.onerror' && e.msg === 'Script boom')).toBe(true)
-    expect(sent.some(e => e.event === 'renderer.onerror' && e.msg === 'Uncaught renderer error')).toBe(true)
-    expect(sent.some(e => e.event === 'renderer.unhandledrejection' && e.msg === 'Unhandled promise rejection: async fail')).toBe(true)
-  } finally { await entry.dispose(); vi.unstubAllGlobals() }
-})

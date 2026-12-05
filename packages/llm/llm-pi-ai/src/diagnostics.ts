@@ -1,7 +1,7 @@
 /** Diagnostic fetch wrapper and wire metadata capture for pi-ai requests. @module dsh-llm-pi-ai/diagnostics */
 
 import type { FetchFunction } from '@earendil-works/pi-ai'
-import { extractLlmRequestId } from '@deepseek-ai/dsh-llm'
+import { extractLlmRequestId, sanitizeLlmErrorBody } from '@deepseek-ai/dsh-llm'
 
 /** Per-request wire facts observed while wrapping one pi-ai fetch call. */
 export interface PiAiWireObservation {
@@ -18,33 +18,33 @@ const FETCH_APIS = new Set([
 ])
 
 /**
- * Report whether pi-ai's adapter for `api` accepts a custom `options.fetch` function.
+ * Report whether pi-ai's adapter for `api` accepts `options.fetch`.
  * @param api - pi-ai wire protocol identifier.
- * @returns true when passing `options.fetch` is supported without throwing.
+ * @returns true when passing `options.fetch` is supported.
  */
 export const supportsDiagnosticFetch = (api: string): boolean => FETCH_APIS.has(api)
 
 /**
- * Wrap `fetch` to record wire status, request id, TTFB, truncated error body snippets,
- * and raw transport or mid-stream read errors without altering response bytes or headers.
- * @param obs - mutable per-request record reset at the start of each fetch attempt.
- * @param startedAt - epoch milliseconds when the request started.
+ * Wrap `fetch` to capture status, request id, TTFB, redacted error body snippets, and transport/stream errors.
+ * @param obs - mutable per-request wire observation.
+ * @param startedAt - request start epoch milliseconds.
  * @param baseFetch - optional fetch implementation; defaults to `globalThis.fetch`.
  * @returns fetch wrapper suitable for pi-ai's `SimpleStreamOptions.fetch`.
  */
 export function createDiagnosticFetch(obs: PiAiWireObservation, startedAt: number, baseFetch?: FetchFunction): FetchFunction {
   return async (input, init) => {
-    Object.assign(obs, { httpStatus: undefined, requestId: undefined, errorBodySnippet: undefined, transportError: undefined })
+    Object.assign(obs, {
+      httpStatus: undefined, requestId: undefined, ttfbMs: undefined, errorBodySnippet: undefined, transportError: undefined,
+    })
     let response: Response
-    try { response = await (baseFetch ?? globalThis.fetch)(input, init) } catch (error: unknown) { obs.transportError = error; throw error }
+    try { response = await (baseFetch ?? globalThis.fetch)(input, init) }
+    catch (error: unknown) { obs.transportError = error; throw error }
     obs.httpStatus = response.status
     obs.requestId = extractLlmRequestId(response.headers)
     obs.ttfbMs = Math.max(0, Date.now() - startedAt)
     if (!response.ok) {
-      try {
-        const text = await response.clone().text()
-        if (text.length > 0) obs.errorBodySnippet = text.length > 1024 ? `${text.slice(0, 1024)}...[truncated]` : text
-      } catch (_bodyReadFailed) { /* best-effort error body capture */ }
+      try { obs.errorBodySnippet = sanitizeLlmErrorBody(await response.clone().text()) }
+      catch (_bodyReadFailed) { /* best-effort error body capture */ }
       return response
     }
     if (response.body === null) return response

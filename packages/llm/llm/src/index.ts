@@ -672,18 +672,15 @@ export class LlmRuntime extends TypertRemoteService {
   @Remote
   async testModel(provider: string, model: string, signal: AbortSignal): Promise<{ ok: boolean; message: string }> {
     const startedAt = Date.now()
-    logLlmDiagnostic(this.ctx, { level: 'info', event: 'llm.test-model.start', msg: `Testing model ${provider}/${model}`, data: { provider, model } })
     const bounded = AbortSignal.any([signal, AbortSignal.timeout(15_000)])
     try {
       await this.resolveModelInfo(provider, model, bounded)
       for await (const chunk of this.stream({ provider, model, messages: [{ role: 'user', content: [{ type: 'text', text: 'Reply OK.' }] }], maxTokens: 32, signal: bounded })) {
         if (chunk.type !== 'finish') continue
-        const durationMs = Math.max(0, Date.now() - startedAt)
         if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') {
-          logLlmDiagnostic(this.ctx, { level: 'warn', event: 'llm.test-model.failed', msg: `Model test failed (${provider}/${model}): ${chunk.reason.failure.message}`, durationMs, data: { provider, model, reason: chunk.reason.kind, failureCode: chunk.reason.failure.code } })
+          logLlmDiagnostic(this.ctx, { level: 'warn', event: 'llm.test-model.failed', msg: `Model test failed (${provider}/${model}): ${chunk.reason.failure.message}`, durationMs: Math.max(0, Date.now() - startedAt), data: { provider, model, reason: chunk.reason.kind, failureCode: chunk.reason.failure.code } })
           return { ok: false, message: chunk.reason.failure.message }
         }
-        logLlmDiagnostic(this.ctx, { level: 'info', event: 'llm.test-model.completed', msg: `Model test succeeded (${provider}/${model})`, durationMs, data: { provider, model, finishReason: chunk.reason.kind } })
         return { ok: true, message: '连接成功' }
       }
       logLlmDiagnostic(this.ctx, { level: 'warn', event: 'llm.test-model.failed', msg: `Model test incomplete (${provider}/${model})`, durationMs: Math.max(0, Date.now() - startedAt), data: { provider, model, reason: 'incomplete-stream' } })
@@ -1249,10 +1246,10 @@ interface PreparedDispatch {
   readonly dispatch: (options: GenerateOptions) => AsyncIterable<StreamChunk>
 }
 
-/** Structured LLM diagnostic record emitted at request, stream, retry, or connectivity-test boundaries. */
+/** Structured LLM diagnostic record emitted through Cordis `ctx.logger`. */
 export interface LlmDiagnosticEvent {
-  readonly level: 'debug' | 'info' | 'warn' | 'error'
-  readonly event?: string
+  readonly level: 'warn' | 'error'
+  readonly event: string
   readonly msg: string
   readonly sessionId?: string
   readonly requestId?: string
@@ -1261,23 +1258,47 @@ export interface LlmDiagnosticEvent {
   readonly error?: unknown
 }
 
+const LLM_REQ_ID_HEADERS = ['x-request-id', 'request-id', 'x-deepseek-request-id', 'anthropic-request-id', 'x-amzn-requestid', 'cf-ray'] as const
+const LLM_SENSITIVE_QUERY_RE = /(?:key|token|secret|auth|sig|signature|password|passwd|pwd|credential)/iu
+const LLM_INLINE_SECRET_RE = /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}|\bsk-[A-Za-z0-9_-]{12,}/gu
+const LLM_URL_QUERY_RE = /(https?:\/\/[^\s?#]+)\?[^\s#]*/giu
+
+function redactLlmText(raw: string, maxLength: number): string {
+  const redacted = raw.replace(LLM_INLINE_SECRET_RE, '[REDACTED]').replace(LLM_URL_QUERY_RE, '$1?[REDACTED]')
+  return redacted.length > maxLength ? `${redacted.slice(0, maxLength)}...[truncated]` : redacted
+}
+
+function serializeLlmError(error: unknown, depth = 3): Record<string, unknown> {
+  if (!(error instanceof Error)) return { message: redactLlmText(String(error), 512) }
+  const src = error as Error & { code?: unknown; errno?: unknown; syscall?: unknown; status?: unknown }
+  return {
+    name: error.name, message: redactLlmText(error.message, 512),
+    ...typeof src.code === 'string' || typeof src.code === 'number' ? { code: src.code } : {},
+    ...typeof src.errno === 'number' ? { errno: src.errno } : {},
+    ...typeof src.syscall === 'string' ? { syscall: src.syscall } : {},
+    ...typeof src.status === 'number' ? { status: src.status } : {},
+    ...typeof error.stack === 'string' ? { stack: redactLlmText(error.stack, 2048) } : {},
+    ...depth > 0 && error.cause !== undefined ? { cause: serializeLlmError(error.cause, depth - 1) } : {},
+  }
+}
+
 /**
- * Forward one structured LLM diagnostic event to the optional `diagnostics` service on `ctx`.
- * @param ctx - Cordis context carrying an optional `diagnostics` service.
+ * Log one structured LLM diagnostic event through Cordis `ctx.logger`.
+ * @param ctx - Cordis context owning the logger.
  * @param event - Structured LLM diagnostic event payload.
  */
 export function logLlmDiagnostic(ctx: Context, event: LlmDiagnosticEvent): void {
-  const diagnostics = ctx.get('diagnostics') as { log(entry: LlmDiagnosticEvent & { readonly module: string }): void } | undefined
-  diagnostics?.log({ ...event, module: 'llm' })
+  ctx.logger[event.level](`${event.event}: ${event.msg} %o`, {
+    ...event.sessionId === undefined ? {} : { sessionId: event.sessionId },
+    ...event.requestId === undefined ? {} : { requestId: event.requestId },
+    ...event.durationMs === undefined ? {} : { durationMs: event.durationMs },
+    ...event.data,
+    ...event.error === undefined ? {} : { error: serializeLlmError(event.error) },
+  })
 }
 
-const LLM_REQ_ID_HEADERS = [
-  'x-request-id', 'request-id', 'x-deepseek-request-id', 'anthropic-request-id', 'x-amzn-requestid', 'cf-ray',
-] as const
-const LLM_SENSITIVE_QUERY_RE = /(?:key|token|secret|auth|sig|signature|password|passwd|pwd|credential)/iu
-
 /**
- * Strip URL userinfo and redact sensitive query parameters for LLM diagnostic records.
+ * Strip URL userinfo and sensitive query values.
  * @param raw - Raw endpoint URL string.
  * @returns Redacted URL string, or `undefined` when empty.
  */
@@ -1289,6 +1310,17 @@ export function sanitizeLlmEndpointUrl(raw: string | undefined): string | undefi
     for (const k of [...u.searchParams.keys()]) { if (LLM_SENSITIVE_QUERY_RE.test(k)) u.searchParams.set(k, '[REDACTED]') }
     return u.toString()
   } catch (_badUrl) { return raw }
+}
+
+/**
+ * Redact inline credentials and URL queries from an HTTP error body and bound its length.
+ * @param raw - Raw HTTP error response text.
+ * @param maxLength - Maximum retained character length.
+ * @returns Redacted truncated snippet, or `undefined` when blank.
+ */
+export function sanitizeLlmErrorBody(raw: string, maxLength = 512): string | undefined {
+  const trimmed = raw.trim()
+  return trimmed.length === 0 ? undefined : redactLlmText(trimmed, maxLength)
 }
 
 /**

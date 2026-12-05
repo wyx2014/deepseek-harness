@@ -6,7 +6,6 @@ import { loadLayeredEnv, reportSkippedBundles } from '@deepseek-ai/dsh-app-boot'
 import { runProfile } from '@deepseek-ai/dsh/profile-boot'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-host-webserver'
-import { installEarlyHostDiagnostics } from '@deepseek-ai/dsh-host-diagnostics'
 import type {} from '@deepseek-ai/dsh-deepseek-account'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import * as desktopOffice from './office.ts'
@@ -24,16 +23,12 @@ async function main(): Promise<void> {
   const resolvedProfile = loadDesktopProfile(runtimeDir, projectDir)
   const { profile } = resolvedProfile
   reportSkippedBundles('dsh', profile)
-  let disposeEarlyDiagnostics: (() => void) | undefined
   const application = runProfile({
     environment: loadLayeredEnv('dsh'),
     profile: 'desktop',
     resolvedProfile,
     patchFiles: [],
     args: ['--no-open', '--host', '127.0.0.1', '--port', '0'],
-    prepare: (hostCtx) => {
-      disposeEarlyDiagnostics = installEarlyHostDiagnostics(hostCtx)
-    },
     ...(process.argv[5] === undefined ? {} : {
       packageManager: {
         command: process.execPath,
@@ -59,7 +54,6 @@ async function main(): Promise<void> {
     // Startup failure is reported by main; shutdown only owns a tree that booted.
     const running = await application.catch(() => undefined)
     await running?.shutdown.shutdown(0)
-    disposeEarlyDiagnostics?.()
     await send({ type: 'shutdown-complete' })
     if (process.connected) process.disconnect()
   })()

@@ -36,8 +36,6 @@ export const DESKTOP_IPC = {
   windowsMenu: 'dsh-desktop:windows-menu',
   notificationShow: 'dsh-desktop:notification-show',
   notificationClick: 'dsh-desktop:notification-click',
-  diagnosticsLogRenderer: 'dsh-desktop:diagnostics-log-renderer',
-  diagnosticsExportToFile: 'dsh-desktop:diagnostics-export-to-file',
 } as const
 
 /** Desktop release update state rendered by desktop-owned UI. */
@@ -75,47 +73,12 @@ export interface DesktopUpdatePresentation {
   readonly failure?: DesktopUpdateFailureKind
 }
 
-/** Renderer diagnostic event accepted by `window.dshDesktop.diagnostics.logRendererEvent`. */
-export interface DesktopRendererLogEntry {
-  readonly level: 'debug' | 'info' | 'warn' | 'error'
-  readonly module?: string
-  readonly event?: string
-  readonly msg: string
-  readonly sessionId?: string
-  readonly data?: Record<string, unknown>
-  readonly error?: { readonly name?: string; readonly message?: string; readonly stack?: string }
-}
-
-/** Options accepted by `window.dshDesktop.diagnostics.exportToFile`. */
-export interface DesktopDiagnosticsExportOptions {
-  readonly windowHours?: number
-  readonly sessionId?: string
-  readonly includeSession?: boolean
-}
-
-/** Result returned by `window.dshDesktop.diagnostics.exportToFile`. */
-export interface DesktopDiagnosticsExportResult {
-  readonly canceled: boolean
-  readonly filePath?: string
-  readonly sizeBytes?: number
-  readonly error?: string
-}
-
-/** Preload diagnostics surface exposed on `window.dshDesktop.diagnostics`. */
-export interface DesktopDiagnosticsApi {
-  /** Persist one structured renderer diagnostic event to rolling local logs. */
-  logRendererEvent(entry: DesktopRendererLogEntry): void
-  /** Prompt for a destination and save a redacted diagnostic ZIP bundle from the Host. */
-  exportToFile(options?: DesktopDiagnosticsExportOptions): Promise<DesktopDiagnosticsExportResult>
-}
-
 /** Product documents cannot supply update versions, package URLs, or installation authorization. */
 export interface DshDesktopProductApi {
   readonly protocolVersion: 1
   readonly browser: DesktopBrowserBridge
   readonly browserAutomation: DesktopBrowserAutomation
   readonly tpcoworkHub: DesktopTpcoworkHubApi
-  readonly diagnostics: DesktopDiagnosticsApi
   readonly keyboard: DesktopKeyboardApi
   readonly shortcuts: DesktopShortcutsApi
   /**

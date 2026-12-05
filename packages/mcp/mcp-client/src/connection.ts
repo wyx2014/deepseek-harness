@@ -24,7 +24,7 @@ import { createTransport } from './transport.ts'
 import { syncTools } from './tools.ts'
 import type { ToolBridgeOptions, ToolDisposers } from './tools.ts'
 import type { Config } from './index.ts'
-import { sanitizeMcpError, sanitizeMcpErrorForDiagnostics } from './redact.ts'
+import { sanitizeMcpError, serializeMcpError } from './redact.ts'
 import { scopeOf, scopeTarget } from '@deepseek-ai/dsh-scope'
 
 function extractHttpStatus(error: unknown): number | undefined {
@@ -159,7 +159,7 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     serverName: config.serverName,
     toolCallTimeoutMs: config.toolCallTimeoutMs,
     redactError: error => sanitizeMcpError(error, config, false),
-    redactDiagnosticError: error => sanitizeMcpErrorForDiagnostics(error, config),
+    redactDiagnosticError: error => serializeMcpError(error, config),
   }
   // The initial sync uses 'throw' when failOnStartupError is configured, so
   // a registration conflict propagates to the startup-await path. Re-syncs
@@ -320,15 +320,6 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
       },
     )
     const closed: PromiseWithResolvers<void> = Promise.withResolvers()
-    const connectStartedAt = Date.now()
-    const logMcp = (level: 'info' | 'warn' | 'error', event: string, msg: string, extra?: Record<string, unknown>, error?: unknown, durationMs?: number): void => {
-      const diag = ctx.get('diagnostics') as { log(entry: Record<string, unknown>): void } | undefined
-      diag?.log({
-        level, module: 'mcp', event, msg, ...durationMs === undefined ? {} : { durationMs },
-        data: { serverName: config.serverName, transport: config.transport, generation: generationNumber, ...extra },
-        ...error === undefined ? {} : { error: sanitizeMcpErrorForDiagnostics(error, config) },
-      })
-    }
     let attemptSettled = false
     let closeObserved = false
     let transport: Transport | undefined
@@ -338,7 +329,10 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     generation.onerror = (error) => {
       if (disposed) return
       const httpStatus = extractHttpStatus(error)
-      logMcp('error', 'mcp.transport.error', `${label}: transport error`, httpStatus === undefined ? {} : { httpStatus }, error)
+      ctx.logger.warn(`${label}: transport error: ${sanitizeMcpError(error, config)} %o`, {
+        serverName: config.serverName, transport: config.transport, generation: generationNumber,
+        ...httpStatus === undefined ? {} : { httpStatus }, error: serializeMcpError(error, config),
+      })
     }
     generation.onclose = () => {
       closeObserved = true
@@ -368,7 +362,6 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     }
     let syncingInitialTools = false
     let instructions: string
-    logMcp('info', 'mcp.connect.start', `${label}: connecting (${config.transport}, generation ${String(generationNumber)})`, { startup })
     try {
       transport = createTransport(config)
       await generation.connect(transport)
@@ -398,12 +391,6 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
       // Disposal clears current ownership before it closes the generation, so
       // only a live supervisor reports an attempt failure.
       if (isCurrent(generation)) {
-        const httpStatus = extractHttpStatus(error)
-        logMcp(
-          fallbackToLegacy ? 'warn' : 'error', fallbackToLegacy ? 'mcp.connect.fallback' : 'mcp.connect.failed',
-          fallbackToLegacy ? `${label}: falling back from modern to legacy protocol negotiation` : `${label}: connection attempt failed`,
-          httpStatus === undefined ? {} : { httpStatus }, error, Math.max(0, Date.now() - connectStartedAt),
-        )
         ctx.logger.warn(
           fallbackToLegacy
             ? `${label}: modern 2026-07-28 tools/list validation failed (${sanitizeMcpError(error, config)}); falling back to legacy negotiation`
@@ -429,10 +416,6 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     serverInstructions = instructions
     connectedAt = Date.now()
     publish('connected')
-    logMcp(
-      'info', 'mcp.connect.completed', `${label}: connected (${String(disposers.size)} tool(s))`,
-      { protocolEra: generation.getProtocolEra(), toolCount: disposers.size }, undefined, Math.max(0, connectedAt - connectStartedAt),
-    )
     if (failedAttempts > 0) ctx.logger.info(`${label}: reconnected and re-synced tools (attempt ${failedAttempts}/${policy.maxAttempts})`)
   }
 

@@ -5,7 +5,6 @@ import { WINDOWS_TITLEBAR_HEIGHT, usesCaptionOverlay } from './windows-layout.ts
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { localDateStamp } from '@deepseek-ai/dsh-host-diagnostics'
 import {
   app,
   BrowserWindow,
@@ -30,11 +29,7 @@ import { DesktopPlatformView, PLATFORM_IPC, platformBounds } from './platform-vi
 import { installDesktopDirectoryPicker } from './directory-picker.ts'
 import { installMicrophonePermissions } from './microphone-permissions.ts'
 import { DesktopBackendController } from './backend-controller.ts'
-import { DESKTOP_IPC, SCHEME, assertDesktopSender, type DesktopDiagnosticsExportResult, type DesktopUpdateState } from './ipc.ts'
-import {
-  attachMainProcessErrorLogging, DesktopFileLogger, exportDiagnosticsBundleToFile,
-  isValidRendererLogSender, parseRendererLogEntry,
-} from './file-logger.ts'
+import { DESKTOP_IPC, SCHEME, assertDesktopSender, type DesktopUpdateState } from './ipc.ts'
 import { readDeviceInfo } from './device-info.ts'
 import { desktopUpdateReadyConfirmation, formatDesktopMessage, resolveDesktopLocale, resolveDesktopStartupLocale } from './locale.ts'
 import { claimDesktopSingleInstance } from './single-instance.ts'
@@ -95,18 +90,6 @@ const rendererConsole = new RendererConsoleTail()
 // set before ready so the first fatal report already resolves under it.
 app.setAppLogsPath()
 
-const desktopLogger = new DesktopFileLogger({ logsDir: app.getPath('logs') })
-attachMainProcessErrorLogging(desktopLogger)
-app.on('child-process-gone', (_event, d) => {
-  desktopLogger.log({
-    level: 'error', process: 'main', module: 'crash', event: 'main.child-process-gone', msg: `Child process gone (${d.type}): ${d.reason}`,
-    data: {
-      type: d.type, reason: d.reason, exitCode: d.exitCode,
-      ...d.serviceName === undefined ? {} : { serviceName: d.serviceName }, ...d.name === undefined ? {} : { name: d.name },
-    },
-  })
-})
-
 function currentDesktopLocale(): ReturnType<typeof resolveDesktopLocale> {
   return resolveDesktopLocale(windowsLanguage ?? app.getLocale())
 }
@@ -148,7 +131,6 @@ function persistCrashReport(error: unknown, source: CrashReportSource): Promise<
 }
 
 function reportFatal(error: unknown, source: CrashReportSource): void {
-  desktopLogger.log({ level: 'error', process: 'main', module: 'crash', event: 'main.fatal', msg: `Fatal desktop error (${source}): ${error instanceof Error ? error.message : String(error)}`, data: { source, phase: backendReady ? 'running' : 'startup' }, error })
   console.error(error)
   if (shuttingDown) {
     // No dialog during shutdown, but the report still records what failed on the way out.
@@ -364,16 +346,6 @@ async function main(): Promise<void> {
   }
   const desktopSettings = readDesktopSettings(app.getPath('userData'))
   void pruneCrashReports(app.getPath('logs'))
-  const writeRuntimeEnv = (localeId: string): void => {
-    desktopLogger.writeRuntimeEnv({
-      appName: process.env.DSH_APP_NAME?.trim() || app.name, appVersion: applicationVersion(), dshVersion: desktopClientVersion(),
-      electronVersion: process.versions.electron, chromeVersion: process.versions.chrome,
-      nodeVersion: process.versions.node, locale: localeId,
-    })
-  }
-  writeRuntimeEnv(resolveDesktopStartupLocale(null, app.getPreferredSystemLanguages()).id)
-  desktopLogger.log({ level: 'info', process: 'main', module: 'boot', event: 'main.startup', msg: `Desktop main starting (${app.name} ${applicationVersion()})`, data: { isPackaged: app.isPackaged, platform: process.platform, arch: process.arch } })
-  app.on('will-quit', () => { desktopLogger.dispose() })
   const journalDirectory = process.env.DSH_DESKTOP_UPDATE_JOURNAL_DIR
   const updateJournal = journalDirectory === undefined ? undefined : new DesktopUpdateJournal(journalDirectory, app.getVersion())
   const resources = runtimeResources()
@@ -535,11 +507,6 @@ async function main(): Promise<void> {
       hostInspectPort, {
         ...hostEnvironment,
         DSH_CLIENT_VERSION: desktopClientVersion(),
-        DSH_DESKTOP_LOGS_DIR: app.getPath('logs'),
-        DSH_APP_NAME: process.env.DSH_APP_NAME?.trim() || app.name,
-        DSH_APP_VERSION: applicationVersion(),
-        DSH_ELECTRON_VERSION: process.versions.electron,
-        DSH_CHROME_VERSION: process.versions.chrome,
         ...(appVersion !== undefined && appVersion !== '' ? { TPCOWORK_APP_VERSION: appVersion } : {}),
       }, onFailure,
       primaryRuntime,
@@ -885,7 +852,6 @@ async function main(): Promise<void> {
     const current = resolveDesktopStartupLocale(next, systemLanguages)
     if (current.id === locale.id) return
     locale = current
-    writeRuntimeEnv(locale.id)
     platformView.notifyLocaleChanged()
     windowsLanguage = locale.id
     refreshApplicationMenu()
@@ -897,24 +863,6 @@ async function main(): Promise<void> {
   ipcMain.handle(DESKTOP_IPC.deviceInfo, (event) => {
     assertProductSender(event)
     return readDeviceInfo()
-  })
-  ipcMain.on(DESKTOP_IPC.diagnosticsLogRenderer, (event, rawEntry: unknown) => {
-    if (!isValidRendererLogSender(event, mainWindow, SCHEME)) return
-    const entry = parseRendererLogEntry(rawEntry)
-    if (entry !== undefined) desktopLogger.logRendererEvent(entry)
-  })
-  ipcMain.handle(DESKTOP_IPC.diagnosticsExportToFile, async (event, rawOptions: unknown): Promise<DesktopDiagnosticsExportResult> => {
-    assertProductSender(event)
-    if (hostUrl === undefined || hostFetch === undefined) return { canceled: false, error: 'Desktop Host is unavailable' }
-    const dialogOpts = {
-      defaultPath: `dsh-diagnostics-${localDateStamp(new Date())}.zip`,
-      filters: [{ name: 'ZIP Archive', extensions: ['zip'] }],
-    }
-    const saveResult = mainWindow !== undefined && !mainWindow.isDestroyed()
-      ? await dialog.showSaveDialog(mainWindow, dialogOpts)
-      : await dialog.showSaveDialog(dialogOpts)
-    if (saveResult.canceled || saveResult.filePath.length === 0) return { canceled: true }
-    return exportDiagnosticsBundleToFile({ hostUrl, hostFetch, targetPath: saveResult.filePath, rawOptions, logger: desktopLogger })
   })
   const taskNotifications = new DesktopTaskNotifications(() => { focusPrimaryWindow() })
   ipcMain.handle(DESKTOP_IPC.notificationShow, (event, value: unknown) => {
@@ -1250,8 +1198,9 @@ async function main(): Promise<void> {
       window.on('show', () => { sessionEnding = false })
     }
     window.on('closed', () => { if (mainWindow === window) mainWindow = undefined })
-    desktopLogger.attachWebContents(window.webContents, 'main-window', (line) => {
-      rendererConsole.push(line)
+    window.webContents.on('console-message', (details) => {
+      if (details.level !== 'error') return
+      rendererConsole.push(`${details.sourceId}:${String(details.lineNumber)} ${details.message}`)
     })
     window.webContents.on('did-fail-load', (_event, code, description, url, isMainFrame) => {
       if (isMainFrame && code !== -3 && !quitting && !window.isDestroyed()) {

@@ -797,29 +797,4 @@ describe('connection lifecycle', () => {
       controller.stop()
     }
   })
-
-  it('forwards reconnect, ready-slow, ready-timeout, and sink errors to desktop diagnostics safely', async () => {
-    vi.useFakeTimers()
-    const [warnSpy, errSpy] = [vi.spyOn(console, 'warn').mockImplementation(() => undefined), vi.spyOn(console, 'error').mockImplementation(() => undefined)]
-    const sent: Array<Record<string, unknown>> = []
-    vi.stubGlobal('dshDesktop', { diagnostics: { logRendererEvent: (e: Record<string, unknown>) => { sent.push(e) } } })
-    let calls = 0
-    const source: ConnectionGenerationSource = s => new Promise<void>((r) => { s.addEventListener('abort', () => { r() }, { once: true }) })
-    const controller = new ConnectionController(source, {
-      onReconnectRequested: () => {
-        calls += 1
-        if (calls === 1) { const c: Record<string, unknown> = {}; c.self = c; throw c }
-        if (calls === 2) throw 'string-sink-err'
-        if (calls === 3) { const e = new Error('stackless'); delete (e as { stack?: string }).stack; throw e }
-        if (calls === 4) throw undefined
-        vi.stubGlobal('dshDesktop', { diagnostics: { logRendererEvent: () => { throw new Error('ipc closed') } } }); throw new Error('with-stack')
-      },
-    }, { backoffBaseMs: 10, backoffFactor: 1, backoffMaxMs: 10, generationReadyWarnMs: 5, generationReadyTimeoutMs: 15 })
-    controller.start()
-    try {
-      await vi.advanceTimersByTimeAsync(160)
-      for (const ev of ['connection.ready-slow', 'connection.ready-timeout', 'connection.reconnect']) expect(sent.some(e => e.event === ev)).toBe(true)
-      expect(sent.filter(e => e.event === 'connection.sink-error').length).toBeGreaterThanOrEqual(4)
-    } finally { controller.stop(); warnSpy.mockRestore(); errSpy.mockRestore(); vi.unstubAllGlobals(); vi.useRealTimers() }
-  })
 })

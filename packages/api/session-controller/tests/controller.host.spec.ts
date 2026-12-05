@@ -100,18 +100,6 @@ describe('SessionController facade', () => {
     expect(inspect).toHaveBeenCalledOnce()
     ctx.emit('agent/status', { agent, status: 'running' })
     ctx.emit('agent/error', { agent, turn: 1, step: 0, error: new Error('fixture failure') })
-    const diagLogs: Array<Record<string, unknown>> = []
-    ctx.provide('diagnostics')
-    ctx.set('diagnostics', { log: (entry: Record<string, unknown>) => diagLogs.push(entry) })
-    ctx.emit('agent/error', { agent, turn: 1, step: 1, error: new Error('logged fixture failure') })
-    expect(diagLogs).toEqual([
-      expect.objectContaining({
-        level: 'error',
-        module: 'agent',
-        event: 'agent.error',
-        sessionId: String(agent.id),
-      }),
-    ])
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'hello' }],
       source: { kind: 'user' },

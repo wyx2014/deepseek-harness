@@ -1,5 +1,17 @@
 import type { Config } from './index.ts'
 
+/** Redacted, JSON-serializable MCP error record suitable for `ctx.logger` `%o` output. */
+export interface McpDiagnosticError {
+  name?: string
+  message: string
+  code?: string | number
+  errno?: number
+  syscall?: string
+  status?: number
+  stack?: string
+  cause?: McpDiagnosticError
+}
+
 /**
  * Remove configured transport credentials and URL query values from raw MCP text.
  * @param text - Raw text.
@@ -21,7 +33,7 @@ export function sanitizeMcpText(text: string, config: Config, maxLength = 4096):
 }
 
 /**
- * Remove configured transport credentials and URL query values from an MCP failure before reporting it.
+ * Remove configured transport credentials and URL query values from an MCP failure.
  * @param error - Raw failure.
  * @param config - MCP server config.
  * @param includeName - Retain Error class name prefix.
@@ -33,23 +45,21 @@ export function sanitizeMcpError(error: unknown, config: Config, includeName = t
 }
 
 /**
- * Clone an MCP failure into a redacted Error preserving stack, cause chain, and error codes.
- * @param error - Raw error.
+ * Serialize an MCP failure into a redacted plain object preserving stack, cause, and codes.
+ * @param error - Raw failure.
  * @param config - MCP server config.
- * @param depth - Cause recursion cap.
- * @returns Redacted Error instance.
+ * @param depth - Max cause recursion depth.
+ * @returns Redacted error record.
  */
-export function sanitizeMcpErrorForDiagnostics(error: unknown, config: Config, depth = 3): Error {
-  if (!(error instanceof Error)) return new Error(sanitizeMcpText(String(error), config, 4096))
-  const cause = depth > 0 && error.cause !== undefined ? sanitizeMcpErrorForDiagnostics(error.cause, config, depth - 1) : undefined
-  const cloned = new Error(sanitizeMcpText(error.message, config, 4096), cause === undefined ? undefined : { cause })
-  cloned.name = error.name
-  if (typeof error.stack === 'string') cloned.stack = sanitizeMcpText(error.stack, config, 4096)
-  const src = error as Error & { code?: unknown; errno?: unknown; syscall?: unknown; status?: unknown }
-  const dst = cloned as Error & { code?: string | number; errno?: number; syscall?: string; status?: number }
-  if (typeof src.code === 'string' || typeof src.code === 'number') dst.code = src.code
-  if (typeof src.errno === 'number') dst.errno = src.errno
-  if (typeof src.syscall === 'string') dst.syscall = src.syscall
-  if (typeof src.status === 'number') dst.status = src.status
-  return cloned
+export function serializeMcpError(error: unknown, config: Config, depth = 3): McpDiagnosticError {
+  if (!(error instanceof Error)) return { message: sanitizeMcpText(String(error), config, 4096) }
+  const out: McpDiagnosticError = { name: error.name, message: sanitizeMcpText(error.message, config, 4096) }
+  const meta = error as Error & { code?: unknown; errno?: unknown; syscall?: unknown; status?: unknown }
+  if (typeof meta.code === 'string' || typeof meta.code === 'number') out.code = meta.code
+  if (typeof meta.errno === 'number') out.errno = meta.errno
+  if (typeof meta.syscall === 'string') out.syscall = meta.syscall
+  if (typeof meta.status === 'number') out.status = meta.status
+  if (typeof error.stack === 'string') out.stack = sanitizeMcpText(error.stack, config, 4096)
+  if (depth > 0 && error.cause !== undefined) out.cause = serializeMcpError(error.cause, config, depth - 1)
+  return out
 }

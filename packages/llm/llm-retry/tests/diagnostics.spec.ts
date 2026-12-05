@@ -1,4 +1,4 @@
-import { Context } from '@deepseek-ai/cordis'
+import { Context, LoggerLevel } from '@deepseek-ai/cordis'
 import { describe, expect, it } from 'vitest'
 import { ProviderRequestId, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 import SessionStore from '@deepseek-ai/dsh-session'
@@ -6,9 +6,15 @@ import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import * as llmRetry from '../src/index.ts'
 
 describe('llm-retry diagnostics logging', () => {
-  it('logs structured llm.retry.scheduled events for normal and always policies', async () => {
-    const [ctx, logs]: [Context, Array<Record<string, unknown>>] = [new Context(), []]
-    ctx.provide('diagnostics'); ctx.set('diagnostics', { log: (e: Record<string, unknown>) => { logs.push(e) } })
+  it('logs llm.retry.scheduled warnings via ctx.logger for normal and always policies', async () => {
+    const ctx = new Context()
+    const entries: Array<{ type: string; msg: string; detail: Record<string, unknown> }> = []
+    ctx.logger.exporter({
+      levels: { default: LoggerLevel.WARN },
+      export: (message) => {
+        entries.push({ type: message.type, msg: String(message.args[0]), detail: message.args[1] as Record<string, unknown> })
+      },
+    })
     ctx.provide('agents'); ctx.set('agents', {})
     await ctx.plugin(SessionStore); await ctx.plugin(SessionProjectionRegistry); await ctx.plugin(llmRetry, {})
     const session = ctx.sessions.create()
@@ -22,8 +28,16 @@ describe('llm-retry diagnostics logging', () => {
       agent, turn: 1, step: 2, provider: 'p2', signal, failure: { code: 'TRANSPORT', message: 'reset' },
       retryPolicy: resolveRetryPolicy({ mode: 'always', backoff: { initialDelayMs: 1, maxDelayMs: 5 } }, 't'),
     }, async () => undefined)).toEqual({ kind: 'retry' })
-    expect(logs[0]).toMatchObject({ level: 'warn', module: 'llm', event: 'llm.retry.scheduled', requestId: 'req-429', data: { mode: 'normal', maxRetries: 2, httpStatus: 429 } })
-    expect(logs[1]).toMatchObject({ level: 'warn', module: 'llm', event: 'llm.retry.scheduled', data: { mode: 'always' } })
+    expect(entries[0]).toMatchObject({
+      type: 'warn',
+      detail: { requestId: 'req-429', mode: 'normal', maxRetries: 2, httpStatus: 429 },
+    })
+    expect(entries[0]?.msg).toContain('llm.retry.scheduled:')
+    expect(entries[1]).toMatchObject({
+      type: 'warn',
+      detail: { mode: 'always', failureCode: 'TRANSPORT' },
+    })
+    expect(entries[1]?.msg).toContain('llm.retry.scheduled:')
     await ctx.fiber.dispose()
   })
 })

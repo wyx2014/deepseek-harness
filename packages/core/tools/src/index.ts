@@ -1474,7 +1474,7 @@ export class ToolRuntime extends Service {
         return {
           kind: 'final-result',
           exec: execution,
-          result: toolErrorResult(new ToolNotFoundError(
+          result: toolErrorResult(this.ctx, execution, new ToolNotFoundError(
             name,
             `only \`${RUN_CODE_NAME}\` is callable directly — call \`${name}\` from inside a \`${RUN_CODE_NAME}\` program instead`,
           )),
@@ -1484,7 +1484,7 @@ export class ToolRuntime extends Service {
     } catch (error: unknown) {
       const execution: MutableToolRunContext = { ...base, arguments: undefined }
       this.contentFinalizers.set(execution, finalizerFor())
-      return { kind: 'final-result', exec: execution, result: toolErrorResult(error) }
+      return { kind: 'final-result', exec: execution, result: toolErrorResult(this.ctx, execution, error) }
     }
   }
 
@@ -1542,7 +1542,7 @@ export class ToolRuntime extends Service {
       }
       return await next({ kind: 'dispatch', exec })
     } catch (error: unknown) {
-      return next({ kind: 'final-result', exec, result: toolErrorResult(error) })
+      return next({ kind: 'final-result', exec, result: toolErrorResult(this.ctx, exec, error) })
     }
   }
 
@@ -1593,27 +1593,7 @@ export class ToolRuntime extends Service {
         ? toolAbortedResult(result)
         : result
     } catch (error: unknown) {
-      const diagnostics = this.ctx.get('diagnostics') as { log(entry: Record<string, unknown>): void } | undefined
-      if (diagnostics !== undefined) {
-        const info = errorInfo(error)
-        let aborted = isAborted(signal)
-        if (!aborted) {
-          try { aborted = error instanceof Error && error.name === 'AbortError' } catch (_hostileError) { /* hostile proxy */ }
-        }
-        diagnostics.log({
-          level: aborted ? 'warn' : 'error', module: 'tool',
-          event: aborted ? 'tool.execution.aborted' : 'tool.execution.failed',
-          msg: aborted ? `Tool "${exec.name}" aborted` : `Tool "${exec.name}" failed${info === undefined ? '' : ` (${info.code})`}`,
-          ...exec.agent === undefined ? {} : { sessionId: String(exec.agent.id) },
-          durationMs: Math.max(0, Date.now() - startedAt),
-          data: {
-            toolName: exec.name, callId: String(exec.callId), rootCallId: String(exec.rootCallId),
-            ...info === undefined ? {} : { errorCode: info.code },
-          },
-          error,
-        })
-      }
-      return toolErrorResult(error)
+      return toolErrorResult(this.ctx, exec, error, startedAt)
     } finally {
       fused.dispose()
       exec.signal = wrapperSignal
@@ -1655,7 +1635,7 @@ export class ToolRuntime extends Service {
           : resultWithDeferredContexts,
       }
     } catch (error: unknown) {
-      return { kind: 'final-result', result: toolErrorResult(error) }
+      return { kind: 'final-result', result: toolErrorResult(this.ctx, exec, error) }
     }
   }
 
@@ -1683,7 +1663,7 @@ export class ToolRuntime extends Service {
           : postResult,
       )
     } catch (error: unknown) {
-      return this.finishScheduledExecution(exec, toolErrorResult(error))
+      return this.finishScheduledExecution(exec, toolErrorResult(this.ctx, exec, error))
     }
   }
 
@@ -1700,13 +1680,13 @@ export class ToolRuntime extends Service {
     try {
       materializedResult = this.materializeFinalResult(result)
     } catch (error: unknown) {
-      materializedResult = this.materializeFinalResult(toolErrorResult(error))
+      materializedResult = this.materializeFinalResult(toolErrorResult(this.ctx, exec, error))
     }
     let finalResult: ToolExecutionResult
     try {
       finalResult = this.materializeFinalResult(this.applyFinalContent(exec, materializedResult))
     } catch (error: unknown) {
-      finalResult = this.materializeFinalResult(toolErrorResult(error))
+      finalResult = this.materializeFinalResult(toolErrorResult(this.ctx, exec, error))
     }
     this.notifyResult(exec, finalResult)
     return finalResult
@@ -1935,14 +1915,28 @@ function createExecutionToken(): ToolExecutionToken {
   return Symbol('dsh.tool.execution') as ToolExecutionToken
 }
 
-function toolErrorResult(error: unknown): ToolExecutionResult {
-  const info = errorInfo(error)
-  const message = errorMessage(error)
-  return {
-    content: [{ type: 'text', text: `Error: ${message}` }],
-    isError: true,
-    error: { message, ...info ? { info } : {} },
-  }
+function toolErrorDetail(error: unknown, fallbackMessage: string, depth = 2): Record<string, unknown> {
+  try {
+    if (!(error instanceof Error)) return { message: fallbackMessage }
+    const raw = error as Error & { code?: unknown }
+    return {
+      name: error.name, message: error.message,
+      ...typeof raw.code === 'string' || typeof raw.code === 'number' ? { code: raw.code } : {},
+      ...typeof error.stack === 'string' ? { stack: error.stack } : {},
+      ...depth > 0 && error.cause !== undefined ? { cause: toolErrorDetail(error.cause, errorMessage(error.cause), depth - 1) } : {},
+    }
+  } catch (_hostileError) { return { message: fallbackMessage } }
+}
+
+function toolErrorResult(ctx: Context, exec: ToolExecution, error: unknown, startedAt?: number): ToolExecutionResult {
+  const [info, message] = [errorInfo(error), errorMessage(error)]
+  ctx.logger.warn(`tools: "${exec.name}" failed${info === undefined ? '' : ` (${info.code})`}: ${message} %o`, {
+    toolName: exec.name,
+    ...exec.agent === undefined ? {} : { sessionId: String(exec.agent.id) },
+    ...startedAt === undefined ? {} : { durationMs: Math.max(0, Date.now() - startedAt) },
+    error: toolErrorDetail(error, message),
+  })
+  return { content: [{ type: 'text', text: `Error: ${message}` }], isError: true, error: { message, ...info ? { info } : {} } }
 }
 
 /** Read live abort state across an await without treating it as synchronously immutable. */

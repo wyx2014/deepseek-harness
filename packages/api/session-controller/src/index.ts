@@ -205,10 +205,7 @@ export class SessionController extends TypertRemoteService {
       ctx.emit('api-session/status', agent.id, status === 'running')
     })
     ctx.on('agent/error', ({ agent, error }) => {
-      const message = errorChain(error)
-      const diagnostics = ctx.get('diagnostics') as { log(entry: Record<string, unknown>): void } | undefined
-      diagnostics?.log({ level: 'error', module: 'agent', event: 'agent.error', msg: message, sessionId: String(agent.id), error })
-      ctx.emit('api-session/error', agent.id, message)
+      ctx.emit('api-session/error', agent.id, errorChain(error))
     })
     ctx.on('session/event', (session, event) => {
       if (event.type === 'request/header') {
