@@ -14,7 +14,7 @@
 
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { specTypeSchemas, type Client, type ImageContent } from '@modelcontextprotocol/client'
+import { SdkError, SdkErrorCode, specTypeSchemas, type Client, type ImageContent } from '@modelcontextprotocol/client'
 import type { Context } from '@deepseek-ai/cordis'
 import { isImageAdmissionError } from '@deepseek-ai/dsh-attachment'
 import type { AttachmentStore, ImageAttachmentRef, ImageMediaType, SaveImageAttachment } from '@deepseek-ai/dsh-attachment'
@@ -32,6 +32,8 @@ export interface ToolBridgeOptions {
   toolCallTimeoutMs: number
   /** Host transport errors may include a credential-bearing URL. */
   redactError?: (error: unknown) => string
+  /** Optional structured error scrubber returning a JSON-serializable record for MCP logs. */
+  redactDiagnosticError?: (error: unknown) => object
 }
 
 /** State for one sync generation: the current set of disposers keyed by public name. */
@@ -120,9 +122,20 @@ export async function syncTools(
 ): Promise<ToolDisposers> {
   // Phase 1: fetch and build the next generation without touching the registry.
   const definitions = new Map<string, ToolDefinition>()
-  const response = client.getServerCapabilities()?.tools === undefined
-    ? { tools: [] }
-    : await client.listTools(undefined, { cacheMode: 'refresh' })
+  const listStartedAt = Date.now()
+  let response: { tools: Awaited<ReturnType<Client['listTools']>>['tools'] } = { tools: [] }
+  if (client.getServerCapabilities()?.tools !== undefined) {
+    try {
+      response = await client.listTools(undefined, { cacheMode: 'refresh' })
+    } catch (error: unknown) {
+      const durationMs = Math.max(0, Date.now() - listStartedAt)
+      const detail = opts.redactDiagnosticError ? opts.redactDiagnosticError(error) : { message: String(error) }
+      ctx.logger.warn(`mcp-client(${opts.serverName}): tools/list failed after ${String(durationMs)}ms %o`, {
+        serverName: opts.serverName, durationMs, error: detail,
+      })
+      throw error
+    }
+  }
   for (const tool of response.tools) {
     const publicName = publicToolName(opts.serverName, tool.name)
     if (definitions.has(publicName)) {
@@ -137,10 +150,28 @@ export async function syncTools(
       inputSchema: tool.inputSchema,
       outputSchema: tool.outputSchema,
       taskRequired: tool.execution?.taskSupport === 'required',
-      call: (args, execution) => client.callTool(
-        { name: tool.name, arguments: args },
-        { signal: execution.signal, timeout: opts.toolCallTimeoutMs, toolDefinition: tool },
-      ).catch((error: unknown) => { throw opts.redactError ? new Error(opts.redactError(error)) : error }),
+      call: async (args, execution) => {
+        const callStartedAt = Date.now()
+        try {
+          return await client.callTool(
+            { name: tool.name, arguments: args },
+            { signal: execution.signal, timeout: opts.toolCallTimeoutMs, toolDefinition: tool },
+          )
+        } catch (error: unknown) {
+          const durationMs = Math.max(0, Date.now() - callStartedAt)
+          const timedOut = SdkError.isInstance(error) && error.code === SdkErrorCode.RequestTimeout
+          ctx.logger[execution.signal.aborted ? 'warn' : 'error'](
+            `mcp-client(${opts.serverName}): tools/call "${tool.name}" ${timedOut ? 'timed out' : 'failed'} after ${String(durationMs)}ms %o`,
+            {
+              serverName: opts.serverName, toolName: tool.name, publicName, durationMs, timeoutMs: opts.toolCallTimeoutMs,
+              timedOut, aborted: execution.signal.aborted,
+              ...execution.agent === undefined ? {} : { sessionId: String(execution.agent.id) },
+              error: opts.redactDiagnosticError ? opts.redactDiagnosticError(error) : { message: String(error) },
+            },
+          )
+          throw opts.redactError ? new Error(opts.redactError(error)) : error
+        }
+      },
     }))
   }
 

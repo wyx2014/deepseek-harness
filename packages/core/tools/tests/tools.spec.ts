@@ -1,5 +1,5 @@
 import { describe, expect, expectTypeOf, it } from 'vitest'
-import { Context } from '@deepseek-ai/cordis'
+import { Context, LoggerLevel } from '@deepseek-ai/cordis'
 import LlmRuntime, { createUserMessage, ToolCallId, HarnessError, type ContentBlock  } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
 import SessionStore, { Session, SessionId } from '@deepseek-ai/dsh-session'
@@ -2891,5 +2891,45 @@ describe('defineTool presentation (presentCall / presentResult)', () => {
     // `unknown`, so malformed shapes pass without a cast.
     expect(tool.presentCall?.({})).toBeUndefined()
     expect(tool.presentResult?.({ wrong: 1 }, { content: [], isError: false })).toBeUndefined()
+  })
+
+  it('logs tool error stack, code, cause, sessionId, and duration via ctx.logger.warn', async () => {
+    const ctx = await setup()
+    const warnings: Array<{ msg: string; detail: Record<string, unknown> }> = []
+    ctx.logger.exporter({
+      levels: { default: LoggerLevel.WARN },
+      export: (message) => {
+        if (message.type === 'warn') warnings.push({ msg: String(message.args[0]), detail: message.args[1] as Record<string, unknown> })
+      },
+    })
+    const rootCause = Object.assign(new Error('disk full'), { code: 'ENOSPC' })
+    const midCause = Object.assign(new Error('write failed', { cause: new Error('leaf', { cause: rootCause }) }), { code: 500 })
+    delete midCause.stack
+    const enoent = Object.assign(new Error('missing file', { cause: midCause }), { code: 'ENOENT' })
+    ctx.tools.register({ ...echoTool, name: 'boom', async execute() { throw enoent } })
+    ctx.tools.register({ ...echoTool, name: 'plain', async execute() { throw new Error('plain boom') } })
+    ctx.tools.register({ ...echoTool, name: 'non-err', async execute() { throw 'raw-throw' } })
+    const hostile = new Proxy({}, { getPrototypeOf() { throw new Error('trap') } })
+    ctx.tools.register({ ...echoTool, name: 'hostile', async execute() { throw hostile } })
+
+    expect((await ctx.tools.execute({ signal: testToolSignal, callId: ToolCallId('c-1'), name: 'boom', arguments: {}, agent: { id: SessionId('sess-1') } as Agent })).isError).toBe(true)
+    expect((await ctx.tools.execute({ signal: testToolSignal, callId: ToolCallId('c-2'), name: 'plain', arguments: {} })).isError).toBe(true)
+    expect((await ctx.tools.execute({ signal: testToolSignal, callId: ToolCallId('c-3'), name: 'non-err', arguments: {} })).isError).toBe(true)
+    expect((await ctx.tools.execute({ signal: testToolSignal, callId: ToolCallId('c-4'), name: 'hostile', arguments: {} })).isError).toBe(true)
+    expect((await ctx.tools.execute({ signal: testToolSignal, callId: ToolCallId('c-5'), name: 'missing', arguments: {} })).isError).toBe(true)
+
+    expect(warnings[0]?.detail).toMatchObject({
+      toolName: 'boom',
+      sessionId: 'sess-1',
+      error: { name: 'Error', code: 'ENOENT', message: 'missing file', cause: { code: 500, cause: { message: 'leaf' } } },
+    })
+    expect(typeof warnings[0]?.detail.durationMs).toBe('number')
+    expect(typeof (warnings[0]?.detail.error as { stack?: unknown }).stack).toBe('string')
+    expect((warnings[0]?.detail.error as { cause?: { cause?: { cause?: unknown } } }).cause?.cause?.cause).toBeUndefined()
+    expect(warnings[1]?.detail).toMatchObject({ toolName: 'plain', error: { name: 'Error', message: 'plain boom' } })
+    expect(warnings[2]?.detail).toMatchObject({ toolName: 'non-err', error: { message: 'raw-throw' } })
+    expect(warnings[3]?.detail).toMatchObject({ toolName: 'hostile', error: { message: '<unprintable thrown value>' } })
+    expect(warnings[4]?.msg).toContain('UNKNOWN_TOOL')
+    await ctx.fiber.dispose()
   })
 })

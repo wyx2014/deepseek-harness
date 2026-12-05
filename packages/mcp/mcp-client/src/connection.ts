@@ -24,8 +24,14 @@ import { createTransport } from './transport.ts'
 import { syncTools } from './tools.ts'
 import type { ToolBridgeOptions, ToolDisposers } from './tools.ts'
 import type { Config } from './index.ts'
-import { sanitizeMcpError } from './redact.ts'
+import { sanitizeMcpError, serializeMcpError } from './redact.ts'
 import { scopeOf, scopeTarget } from '@deepseek-ai/dsh-scope'
+
+function extractHttpStatus(error: unknown): number | undefined {
+  if (typeof error !== 'object' || error === null) return undefined
+  const r = error as { status?: unknown; statusCode?: unknown; code?: unknown }
+  return [r.status, r.statusCode, r.code].find((c): c is number => typeof c === 'number' && Number.isInteger(c) && c >= 100 && c <= 599)
+}
 
 /** Value-only connection observation; never contains transport or credential values. */
 export interface McpConnectionStatus {
@@ -153,6 +159,7 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     serverName: config.serverName,
     toolCallTimeoutMs: config.toolCallTimeoutMs,
     redactError: error => sanitizeMcpError(error, config, false),
+    redactDiagnosticError: error => serializeMcpError(error, config),
   }
   // The initial sync uses 'throw' when failOnStartupError is configured, so
   // a registration conflict propagates to the startup-await path. Re-syncs
@@ -319,6 +326,14 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     const hasClosed = (): boolean => closeObserved
     client = generation
     closeClient = closeGeneration
+    generation.onerror = (error) => {
+      if (disposed) return
+      const httpStatus = extractHttpStatus(error)
+      ctx.logger.warn(`${label}: transport error: ${sanitizeMcpError(error, config)} %o`, {
+        serverName: config.serverName, transport: config.transport, generation: generationNumber,
+        ...httpStatus === undefined ? {} : { httpStatus }, error: serializeMcpError(error, config),
+      })
+    }
     generation.onclose = () => {
       closeObserved = true
       closed.resolve()

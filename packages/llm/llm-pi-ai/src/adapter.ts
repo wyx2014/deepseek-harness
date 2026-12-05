@@ -43,10 +43,12 @@ import {
   LlmAdapter,
   LlmError,
   ReasoningEffortId,
+  sanitizeLlmEndpointUrl,
 } from '@deepseek-ai/dsh-llm'
 import type {
   GenerateOptions,
   ImageAttachmentAccess,
+  LlmDiagnosticEvent,
   LlmModelInfo,
   LlmProviderInfo,
   LlmResolvedModelInfo,
@@ -64,6 +66,7 @@ import { conversationUpdates, createModels, getSupportedThinkingLevels } from '.
 import { toStreamChunks } from './stream.ts'
 import { applyReasoningLevel, reasoningSpecOf } from './reasoning-rules.ts'
 import type { ReasoningSpec } from './reasoning-rules.ts'
+import { createDiagnosticFetch, supportsDiagnosticFetch, type PiAiWireObservation } from './diagnostics.ts'
 
 /**
  * Initially active declaration added to an Anthropic request whose projected
@@ -115,6 +118,8 @@ export interface PiAiAdapterOptions {
    * conversion because its stored replay state is unusable by this build.
    */
   onReplayDegrade?: (detail: { provider: string; model: string; reason: string }) => void
+  /** Observe failed or aborted request diagnostics. */
+  onDiagnostic?: (event: LlmDiagnosticEvent) => void
 }
 
 /** The two auth injectables a pi-ai collection is built with. */
@@ -434,6 +439,22 @@ export class PiAiAdapter extends LlmAdapter {
       : AbortSignal.any([options.signal, consumer.signal])
     const streamIdleTimeoutMs = profile.streamIdleTimeoutMs
     using watchdog = idleWatchdog(upstream, streamIdleTimeoutMs, 'LLM_STREAM_IDLE_TIMEOUT')
+    const [startedAt, baseURL] = [Date.now(), sanitizeLlmEndpointUrl(model.baseUrl)]
+    const sessionId = options.sessionId === undefined ? undefined : String(options.sessionId)
+    const obs: PiAiWireObservation = {}
+    const wireData = (): Record<string, unknown> => ({
+      provider: options.provider, model: options.model, api: model.api, baseURL,
+      ...obs.httpStatus === undefined ? {} : { httpStatus: obs.httpStatus },
+      ...obs.ttfbMs === undefined ? {} : { ttfbMs: obs.ttfbMs },
+      ...obs.errorBodySnippet === undefined ? {} : { errorBodySnippet: obs.errorBodySnippet },
+    })
+    const emitDiag = (level: 'warn' | 'error', event: string, msg: string, extra?: Record<string, unknown>, error?: unknown): void => {
+      this.config.onDiagnostic?.({
+        level, event, msg, durationMs: Math.max(0, Date.now() - startedAt),
+        ...sessionId === undefined ? {} : { sessionId }, ...obs.requestId === undefined ? {} : { requestId: obs.requestId },
+        data: { ...wireData(), ...extra }, ...error === undefined ? {} : { error },
+      })
+    }
 
     try {
       const containsImage = options.messages.some(message => contentHasImage(message.content))
@@ -462,10 +483,12 @@ export class PiAiAdapter extends LlmAdapter {
         ...profileOptions(profile, reasoning, apiKey),
         ...options.temperature === undefined ? {} : { temperature: options.temperature },
         ...options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens },
-        ...options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },
+        ...sessionId === undefined ? {} : { sessionId },
         ...spec === undefined || ruleLevel === undefined
           ? {}
           : { onPayload: (payload: unknown) => applyReasoningLevel(payload, spec, ruleLevel) },
+        ...this.config.onDiagnostic !== undefined && supportsDiagnosticFetch(model.api)
+          ? { fetch: createDiagnosticFetch(obs, startedAt) } : {},
         signal: watchdog.signal,
         // Profile headers are deployment-owned; attribution names are
         // Harness-owned and therefore win collisions.
@@ -480,6 +503,11 @@ export class PiAiAdapter extends LlmAdapter {
             exhausted = true
             return
           }
+          if (result.value.type === 'finish') {
+            const r = result.value.reason
+            if (r.kind === 'error') emitDiag('error', 'llm.request.failed', `LLM request failed (${options.provider}/${options.model}): ${r.failure.message}`, { failureCode: r.failure.code }, obs.transportError ?? new Error(r.failure.message))
+            else if (r.kind === 'aborted') emitDiag('warn', 'llm.request.aborted', `LLM request aborted (${options.provider}/${options.model}): ${r.failure.message}`, { failureCode: r.failure.code })
+          }
           yield result.value
         }
       } finally {
@@ -492,13 +520,13 @@ export class PiAiAdapter extends LlmAdapter {
         }
       }
     } catch (error: unknown) {
-      if (timeoutOf(watchdog.signal, 'LLM_STREAM_IDLE_TIMEOUT') !== undefined) {
-        throw new LlmError(`pi-ai stream idle timeout after ${streamIdleTimeoutMs}ms`, 'TIMEOUT', { cause: error })
-      }
-      if (options.signal?.aborted) {
-        throw new LlmError('pi-ai request aborted by caller', 'ABORTED', { cause: error })
-      }
-      throw error
+      const isAborted = timeoutOf(watchdog.signal, 'LLM_STREAM_IDLE_TIMEOUT') === undefined && options.signal?.aborted === true
+      const mapped: unknown = timeoutOf(watchdog.signal, 'LLM_STREAM_IDLE_TIMEOUT') !== undefined
+        ? new LlmError(`pi-ai stream idle timeout after ${streamIdleTimeoutMs}ms`, 'TIMEOUT', { cause: error })
+        : options.signal?.aborted ? new LlmError('pi-ai request aborted by caller', 'ABORTED', { cause: error }) : error
+      const detail = mapped instanceof Error ? mapped.message : String(mapped)
+      emitDiag(isAborted ? 'warn' : 'error', isAborted ? 'llm.request.aborted' : 'llm.request.failed', `LLM request ${isAborted ? 'aborted' : 'failed'} (${options.provider}/${options.model}): ${detail}`, mapped instanceof LlmError ? { failureCode: mapped.code } : {}, obs.transportError ?? mapped)
+      throw mapped
     } finally {
       consumer.abort('pi-ai stream consumer stopped')
     }

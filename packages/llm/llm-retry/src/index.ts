@@ -10,7 +10,7 @@ import type { Context, Events } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { z as zod } from 'zod'
 import type { Agent, RequestErrorAction } from '@deepseek-ai/dsh-agent'
-import type { LlmFailure, ResolvedRetryPolicy } from '@deepseek-ai/dsh-llm'
+import { logLlmDiagnostic, type LlmFailure, type ResolvedRetryPolicy } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-session-projection'
 import { RetryId } from './brand.ts'
 import type { LlmRetryEventData } from './types.ts'
@@ -186,6 +186,16 @@ export function apply(ctx: Context, config: Config = {}, internals: RetryInterna
         failure,
       }
     agent.session.append('llm/retry', eventData)
+    logLlmDiagnostic(ctx, {
+      level: 'warn', event: 'llm.retry.scheduled',
+      msg: `Scheduling LLM retry ${String(retry)} for "${provider}" in ${String(delayMs)}ms (${failure.code})`,
+      sessionId: String(agent.id), ...failure.requestId === undefined ? {} : { requestId: String(failure.requestId) },
+      data: {
+        provider, turn, step, retry, mode: policy.mode, delayMs, failureCode: failure.code,
+        ...policy.mode === 'normal' ? { maxRetries: policy.maxRetries } : {},
+        ...failure.status === undefined ? {} : { httpStatus: failure.status },
+      },
+    })
     if (!await cancellableDelay(delayMs, fusedSignal)) return
     agent.session.append('llm/retry-started', { retryId, turn, step, retry })
     return { kind: 'retry' }

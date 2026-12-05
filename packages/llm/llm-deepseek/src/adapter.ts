@@ -1,6 +1,6 @@
 /** Direct Messages transport with one cancellable lifecycle per model request. */
 
-import { attributionHeaders, LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
+import { attributionHeaders, extractLlmRequestId, LlmAdapter, LlmError, sanitizeLlmEndpointUrl, sanitizeLlmErrorBody } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, ImageAttachmentAccessResolver, PreparedAdapterCall, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { DeepSeekLlmApiJson } from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
 import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
@@ -17,6 +17,13 @@ import { translate } from './translate.ts'
 import { providerError, providerErrorDetail } from './transport.ts'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { resolveRequestImageTarget } from './request-pricing.ts'
+
+interface DeepSeekWireObservation {
+  httpStatus?: number | undefined
+  requestId?: string | undefined
+  ttfbMs?: number | undefined
+  errorBodySnippet?: string | undefined
+}
 
 /** DeepSeek provider using Messages content and native thinking replay. */
 export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapter {
@@ -66,7 +73,9 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
     const consumer = new AbortController()
     const signal = options.signal === undefined ? consumer.signal : AbortSignal.any([consumer.signal, options.signal])
     using watchdog = idleWatchdog(signal, connection.streamIdleTimeoutMs, 'MESSAGES_IDLE')
-    const iterator = this.request(options, connection, watchdog.signal, () => { watchdog.pulse() })
+    const [startedAt, sessionId] = [Date.now(), options.sessionId === undefined ? undefined : String(options.sessionId)]
+    const wire: DeepSeekWireObservation = {}
+    const iterator = this.request(options, connection, watchdog.signal, () => { watchdog.pulse() }, startedAt, wire)
     try {
       while (true) {
         const next = await watchdog.next(iterator)
@@ -74,10 +83,29 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
         yield next.value
       }
     } catch (error) {
-      if (timeoutOf(watchdog.signal, 'MESSAGES_IDLE') !== undefined) throw new LlmError('DeepSeek Messages stream idle timeout', 'TIMEOUT', { cause: error })
-      if (options.signal?.aborted) throw new LlmError('DeepSeek Messages request aborted', 'ABORTED', { cause: error })
-      if (error instanceof LlmError) throw error
-      throw new LlmError('DeepSeek Messages transport failed', 'TRANSPORT', { cause: error })
+      const isAborted = timeoutOf(watchdog.signal, 'MESSAGES_IDLE') === undefined && options.signal?.aborted === true
+      const mapped = timeoutOf(watchdog.signal, 'MESSAGES_IDLE') !== undefined
+        ? new LlmError('DeepSeek Messages stream idle timeout', 'TIMEOUT', { cause: error })
+        : options.signal?.aborted ? new LlmError('DeepSeek Messages request aborted', 'ABORTED', { cause: error })
+          : error instanceof LlmError ? error : new LlmError('DeepSeek Messages transport failed', 'TRANSPORT', { cause: error })
+      this.dependencies.onDiagnostic?.({
+        level: isAborted ? 'warn' : 'error',
+        event: isAborted ? 'llm.request.aborted' : 'llm.request.failed',
+        msg: `DeepSeek request ${isAborted ? 'aborted' : 'failed'} (${options.provider}/${options.model}): ${mapped.message}`,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        ...sessionId === undefined ? {} : { sessionId },
+        ...wire.requestId === undefined ? {} : { requestId: wire.requestId },
+        data: {
+          provider: options.provider, model: options.model, baseURL: sanitizeLlmEndpointUrl(connection.baseURL),
+          failureCode: mapped.code,
+          ...options.purpose === undefined ? {} : { purpose: options.purpose },
+          ...wire.httpStatus === undefined ? {} : { httpStatus: wire.httpStatus },
+          ...wire.ttfbMs === undefined ? {} : { ttfbMs: wire.ttfbMs },
+          ...wire.errorBodySnippet === undefined ? {} : { errorBodySnippet: wire.errorBodySnippet },
+        },
+        error: mapped,
+      })
+      throw mapped
     } finally {
       consumer.abort()
       // The abort above owns the socket teardown. A demand the deadline abandoned
@@ -89,7 +117,12 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
   }
 
   private async * request(
-    options: GenerateOptions, connection: C, signal: AbortSignal, activity: () => void,
+    options: GenerateOptions,
+    connection: C,
+    signal: AbortSignal,
+    activity: () => void,
+    startedAt: number,
+    wire: DeepSeekWireObservation,
   ): AsyncGenerator<StreamChunk> {
     signal.throwIfAborted()
     const { messages, versions } = await prepareImages(
@@ -135,6 +168,7 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
             ? [MESSAGES_TOOL_CHANGES_BETA]
             : [],
         ]
+        Object.assign(wire, { httpStatus: undefined, requestId: undefined, ttfbMs: undefined, errorBodySnippet: undefined })
         const response = await fetch(`${messagesApiRoot(connection.baseURL)}/messages`, {
           method: 'POST', signal, body: extensions.payload, redirect: 'error',
           headers: {
@@ -148,11 +182,15 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
             ...options.purpose === 'compaction' ? { 'x-deepseek-harness-compact': '1' } : {},
           },
         })
+        wire.httpStatus = response.status
+        wire.ttfbMs = Math.max(0, Date.now() - startedAt)
+        wire.requestId = extractLlmRequestId(response.headers)
         if (!response.ok) {
           const text = await response.text()
           let raw: unknown
           try { raw = JSON.parse(text) } catch (_nonJsonGatewayError) {
             // HTTP status is authoritative when a gateway does not return JSON.
+            wire.errorBodySnippet = sanitizeLlmErrorBody(text)
           }
           const detail = providerErrorDetail(raw)
           if (await files.retry(detail)) continue
