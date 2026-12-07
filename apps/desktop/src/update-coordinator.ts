@@ -3,13 +3,32 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { app } from 'electron'
-import electronUpdater, { type AppUpdater, type ProgressInfo, type UpdateInfo } from 'electron-updater'
+import electronUpdater, { type AppUpdater, type ProgressInfo, type UpdateCheckResult, type UpdateInfo } from 'electron-updater'
 import { gt, valid } from 'semver'
 import type { DesktopUpdateState } from './ipc.ts'
 import { DesktopUpdateHttpExecutor } from './update-http-executor.ts'
 import { DesktopUpdatePreparationError } from './update-error.ts'
 
 const { autoUpdater } = electronUpdater
+
+/** Updater backend contract shared by electron-updater and the Linux DEB updater. */
+export interface DesktopAppUpdater {
+  autoDownload: boolean
+  autoInstallOnAppQuit: boolean
+  channel: string | null
+  allowPrerelease: boolean
+  allowDowngrade: boolean
+  setFeedURL(options: { provider: 'generic'; url: string; channel?: string }): void
+  checkForUpdates(): Promise<UpdateCheckResult | null>
+  downloadUpdate(): Promise<string[]>
+  quitAndInstall(isSilent?: boolean, isForceRunAfter?: boolean): void
+  on(event: 'download-progress', listener: (progress: ProgressInfo) => void): unknown
+  on(event: 'update-downloaded', listener: (info: UpdateInfo) => void): unknown
+  on(event: 'error', listener: (error: Error) => void): unknown
+  off(event: 'download-progress', listener: (progress: ProgressInfo) => void): unknown
+  off(event: 'update-downloaded', listener: (info: UpdateInfo) => void): unknown
+  off(event: 'error', listener: (error: Error) => void): unknown
+}
 
 /** Owns one updater target until its download and installation settle. */
 export class DesktopUpdateCoordinator {
@@ -45,17 +64,19 @@ export class DesktopUpdateCoordinator {
    * @param updater - Process-owned Electron updater, replaceable at the network/platform test boundary.
    * @param enabled - Whether this process has a packaged update source.
    * @param currentVersion - Actual installed application version.
-   * @param channel - Installed package channel; omitted test/local callers retain nightly.
    * @param downloadResult - Once per completed download attempt, including platform preparation failures.
+   * @param channel - Installed package channel; omitted test/local callers retain nightly.
+   * @param feedUrl - Optional runtime generic feed URL override (for example SkillHub or local test server).
    */
   constructor(
     private readonly publish: (state: DesktopUpdateState) => DesktopUpdateState,
     private readonly beforeRestart: () => Promise<boolean>,
-    private readonly updater: AppUpdater = autoUpdater,
-    private readonly enabled: () => boolean = () => app.isPackaged && existsSync(join(process.resourcesPath, 'app-update.yml')),
+    private readonly updater: DesktopAppUpdater = autoUpdater,
+    private readonly enabled: () => boolean = () => app.isPackaged && (feedUrl !== undefined || existsSync(join(process.resourcesPath, 'app-update.yml'))),
     private readonly currentVersion: () => string = () => app.getVersion(),
     private readonly downloadResult?: (success: boolean, reason?: string) => void,
     private readonly channel: 'nightly' | 'latest' = 'nightly',
+    feedUrl?: string,
   ) {
     if (updater === autoUpdater) {
       // electron-updater omits this internal transport property from its public declarations.
@@ -63,7 +84,7 @@ export class DesktopUpdateCoordinator {
       const transportOwner = updater as AppUpdater & { httpExecutor: DesktopUpdateHttpExecutor }
       transportOwner.httpExecutor = new DesktopUpdateHttpExecutor(
         Number(process.env.DSH_DESKTOP_UPDATE_HTTP_IDLE_TIMEOUT_MS ?? 60_000),
-        (authInfo, callback) => { updater.emit('login', authInfo, callback) },
+        (authInfo, callback) => { autoUpdater.emit('login', authInfo, callback) },
       )
     }
     this.updater.autoDownload = false
@@ -72,6 +93,9 @@ export class DesktopUpdateCoordinator {
     this.updater.allowPrerelease = channel === 'nightly'
     // Selecting a channel can enable downgrade in electron-updater.
     this.updater.allowDowngrade = false
+    if (feedUrl !== undefined) {
+      this.updater.setFeedURL({ provider: 'generic', url: feedUrl.replace(/\/+$/u, ''), channel })
+    }
     this.updater.on('download-progress', this.onProgress)
     this.updater.on('update-downloaded', this.onDownloaded)
     this.updater.on('error', this.onError)
@@ -136,7 +160,7 @@ export class DesktopUpdateCoordinator {
       try {
         if (!await this.beforeRestart()) return this.setState({ phase: 'ready', version })
         this.assertLive()
-        this.updater.quitAndInstall(true, true)
+        this.updater.quitAndInstall(false, true)
         return this.current
       } catch (error) {
         if (this.current.phase === 'error' && this.current.failedOperation === 'install') return this.current

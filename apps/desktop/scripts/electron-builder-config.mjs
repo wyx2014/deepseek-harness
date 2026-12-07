@@ -16,7 +16,7 @@ import {
   installWindowsNsisBootstrapSigner,
   resolveWindowsUpdatePublisher,
 } from './windows-sign.mjs'
-import { resolveDesktopAutoUpdateConfig } from './desktop-auto-update-environment.mjs'
+import { resolveDesktopAutoUpdateConfig, resolveDesktopUpdateChannel } from './desktop-auto-update-environment.mjs'
 import { resolveDesktopBuildCommit } from './desktop-build-commit.mjs'
 import { resolveDesktopBuildVersion, resolveDesktopProductVersion } from './desktop-build-version.mjs'
 import { resolveDesktopPolicyEnvironment } from './desktop-policy-environment.mjs'
@@ -57,6 +57,32 @@ function diskImageLayout() {
       { x: 140, y: 214 },
       { x: 400, y: 214, type: 'link', path: '/Applications' },
     ],
+  }
+}
+
+/**
+ * Resolve an explicit generic update feed URL (for example SkillHub hosting) without COS/EV constraints.
+ * @param {NodeJS.ProcessEnv} env - Packaging environment.
+ * @param {string} buildVersion - Effective packaged build version.
+ * @returns {{ publicUrl: string, channel: 'nightly' | 'latest' }} Generic feed settings.
+ */
+function resolveCustomDesktopUpdateConfig(env, buildVersion) {
+  const raw = env.DSH_DESKTOP_UPDATE_URL?.trim()
+  let parsed
+  try {
+    parsed = new URL(raw)
+  } catch {
+    throw new Error('desktop auto-update: DSH_DESKTOP_UPDATE_URL must be a valid HTTP or HTTPS URL')
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('desktop auto-update: DSH_DESKTOP_UPDATE_URL must be a plain HTTP or HTTPS URL without credentials, query, or fragment')
+  }
+  const channel = env.DSH_DESKTOP_UPDATE_CHANNEL
+    ? resolveDesktopUpdateChannel(env)
+    : (buildVersion.includes('-') ? 'nightly' : 'latest')
+  return {
+    publicUrl: parsed.href.replace(/\/+$/u, ''),
+    channel,
   }
 }
 
@@ -119,13 +145,15 @@ export function createElectronBuilderConfig(
   if (windowsSigner !== undefined) {
     installWindowsNsisBootstrapSigner({ sign: windowsSigner })
   }
-  const update = unsigned ? undefined : resolveDesktopAutoUpdateConfig(env, resolvedPlatform, resolvedArch)
   if (preparedRuntime !== undefined) buildPaths.dsh = preparedRuntime
   // electron-builder merges extraMetadata into the packaged manifest, so a build version here reaches
   // the artifact names, the update feed, and the installed app.getVersion() the updater compares against.
   const runtimeVersion = JSON.parse(readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8')).version
   const productVersion = resolveDesktopProductVersion(env, runtimeVersion)
   const buildVersion = resolveDesktopBuildVersion(env, productVersion)
+  const update = env.DSH_DESKTOP_UPDATE_URL?.trim()
+    ? resolveCustomDesktopUpdateConfig(env, buildVersion)
+    : (unsigned ? undefined : resolveDesktopAutoUpdateConfig(env, resolvedPlatform, resolvedArch))
   if (update?.channel === 'latest' && buildVersion.includes('-')) throw new Error('desktop package: latest requires a stable version')
   const packaged = resolveDesktopBuildCommit(env)
   const productName = env.DSH_DESKTOP_PRODUCT_NAME ?? 'TP Cowork'
@@ -267,7 +295,7 @@ export function createElectronBuilderConfig(
       )
     },
     win: {
-      icon: env.DSH_DESKTOP_PRODUCT_ICON ?? fileURLToPath(new URL('../resources/icon-windows.png', import.meta.url)),
+      icon: fileURLToPath(new URL('../resources/icon-windows.ico', import.meta.url)),
       forceCodeSigning: !unsigned,
       signtoolOptions: {
         sign: windowsSigner,

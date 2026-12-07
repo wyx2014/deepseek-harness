@@ -35,6 +35,7 @@ import { desktopUpdateReadyConfirmation, formatDesktopMessage, resolveDesktopLoc
 import { claimDesktopSingleInstance } from './single-instance.ts'
 import { desktopUpdateChannel } from './update-channel.ts'
 import { DesktopUpdateCoordinator } from './update-coordinator.ts'
+import { LinuxDebUpdater } from './linux-deb-updater.ts'
 import { DesktopCommandManager } from './command-management.ts'
 import { serveWebDocument, authenticateWebHost, authenticatedHostFetch, forwardWebRequest } from './web-document.ts'
 import { DesktopFatalRecovery } from './fatal-recovery.ts'
@@ -653,9 +654,31 @@ async function main(): Promise<void> {
 
   const manifest: unknown = JSON.parse(await readFile(join(app.getAppPath(), 'package.json'), 'utf8'))
   const updateChannel = desktopUpdateChannel(manifest)
+  const runtimeUpdateFeedUrl = (() => {
+    const raw = process.env.TPCOWORK_UPDATE_URL?.trim() || process.env.DSH_DESKTOP_UPDATE_URL?.trim()
+    if (!raw) return undefined
+    try {
+      const parsed = new URL(raw)
+      if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password || parsed.search || parsed.hash) {
+        return undefined
+      }
+      return parsed.href.replace(/\/+$/u, '')
+    } catch {
+      return undefined
+    }
+  })()
+  const linuxDebUpdater = process.platform === 'linux' && !process.env.APPIMAGE
+    ? new LinuxDebUpdater(
+        () => app.getVersion(),
+        () => app.getPath('downloads'),
+        (filePath) => { shell.showItemInFolder(filePath) },
+        join(process.resourcesPath, 'app-update.yml'),
+      )
+    : undefined
   const updates = new DesktopUpdateCoordinator(
     publishUpdate,
     async () => {
+      if (linuxDebUpdater !== undefined) return true
       await commandManager.idle()
       await workspaceRecovery
       await startup?.catch(() => undefined)
@@ -704,9 +727,10 @@ async function main(): Promise<void> {
       }
       return true
     },
-    undefined, undefined, undefined,
+    linuxDebUpdater, undefined, undefined,
     (success, reason) => { void track('desktop_upgrade_download_result', { is_success: success, ...reason === undefined ? {} : { error_reason: reason } }) },
     updateChannel,
+    runtimeUpdateFeedUrl,
   )
 
   const updateSchedule = new DesktopUpdateSchedule(updates, resolveDesktopUpdateScheduleConfig(process.env))
@@ -1131,7 +1155,7 @@ async function main(): Promise<void> {
           shortcuts.sendEditingKey(keyCode, modifiers)
         },
       })
-      const items: MenuItemConstructorOptions[] = name === 'application' ? applicationItems().filter(item => ![currentDesktopLocale().messages.checkUpdatesMenu, currentDesktopLocale().messages.cliCommandMenu].includes(item.label ?? '')).filter((item, index, items) => item.type !== 'separator' || (index > 0 && index < items.length - 1 && items[index - 1]?.type !== 'separator')) : [
+      const items: MenuItemConstructorOptions[] = name === 'application' ? applicationItems().filter(item => ![currentDesktopLocale().messages.cliCommandMenu].includes(item.label ?? '')).filter((item, index, items) => item.type !== 'separator' || (index > 0 && index < items.length - 1 && items[index - 1]?.type !== 'separator')) : [
         editItem(currentDesktopLocale().messages.undo, 'Z', ['control'], 'Ctrl+Z'),
         editItem(currentDesktopLocale().messages.redo, 'Y', ['control'], 'Ctrl+Y'),
         { type: 'separator' },
