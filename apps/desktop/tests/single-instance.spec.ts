@@ -16,17 +16,21 @@ describe('desktop single-instance ownership', () => {
     expect(on).not.toHaveBeenCalled()
   })
 
-  it('routes a later launch to the primary process', () => {
-    let secondInstance: (() => void) | undefined
-    const focus = vi.fn()
+  it('routes a later launch with its commandLine arguments to the primary process', () => {
+    let secondInstance: ((event: unknown, commandLine?: readonly string[]) => void) | undefined
+    const onSecondInstance = vi.fn()
     const application = {
       requestSingleInstanceLock: () => true,
       quit: vi.fn(),
-      on: vi.fn((_event: 'second-instance', listener: () => void) => { secondInstance = listener }),
+      on: vi.fn((_event: 'second-instance', listener: (event: unknown, commandLine?: readonly string[]) => void) => {
+        secondInstance = listener
+      }),
     } satisfies DesktopSingleInstanceApplication
 
-    expect(claimDesktopSingleInstance(application, focus)).toBe(true)
-    secondInstance?.()
-    expect(focus).toHaveBeenCalledOnce()
+    expect(claimDesktopSingleInstance(application, onSecondInstance)).toBe(true)
+    secondInstance?.({}, ['tp-cowork', 'dsh://open'])
+    secondInstance?.({})
+    expect(onSecondInstance).toHaveBeenNthCalledWith(1, ['tp-cowork', 'dsh://open'])
+    expect(onSecondInstance).toHaveBeenNthCalledWith(2, [])
   })
 })

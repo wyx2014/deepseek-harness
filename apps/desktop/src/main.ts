@@ -33,6 +33,7 @@ import { DESKTOP_IPC, SCHEME, assertDesktopSender, type DesktopUpdateState } fro
 import { readDeviceInfo } from './device-info.ts'
 import { desktopUpdateReadyConfirmation, formatDesktopMessage, resolveDesktopLocale, resolveDesktopStartupLocale } from './locale.ts'
 import { claimDesktopSingleInstance } from './single-instance.ts'
+import { findDesktopProtocolAction, parseDesktopProtocolUrl, type DesktopProtocolAction } from './protocol-url.ts'
 import { desktopUpdateChannel } from './update-channel.ts'
 import { DesktopUpdateCoordinator } from './update-coordinator.ts'
 import { DesktopCommandManager } from './command-management.ts'
@@ -69,8 +70,17 @@ import { DesktopBackgroundNotice } from './background-notice.ts'
 import { DesktopTaskNotifications, packagedAppId, parseDesktopTaskNotification } from './task-notifications.ts'
 
 let focusPrimaryWindow = (): void => {}
+let pendingProtocolAuthCode: string | undefined
+let dispatchProtocolAuth = (code: string): void => { pendingProtocolAuthCode = code }
 let stopForRecovery = async (): Promise<void> => {}
 let shuttingDown = false
+
+function handleProtocolAction(action: DesktopProtocolAction | undefined): boolean {
+  if (action === undefined) return false
+  focusPrimaryWindow()
+  if (action.kind === 'auth') dispatchProtocolAuth(action.code)
+  return true
+}
 /**
  * Set by quit entries that must not ask: crash recovery exit and restart, and the
  * development restart command. The installer handoff has its own before-quit branch.
@@ -456,7 +466,15 @@ async function main(): Promise<void> {
       if (mainWindow === undefined || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return
       mainWindow.webContents.send(TPCOWORK_HUB_IPC.changed, state)
     },
-  })
+  }, false)
+  dispatchProtocolAuth = (code) => {
+    if (!quitting) void tpcoworkHub.handleProtocolAuth(code)
+  }
+  if (pendingProtocolAuthCode !== undefined) {
+    const initialCode = pendingProtocolAuthCode
+    pendingProtocolAuthCode = undefined
+    dispatchProtocolAuth(initialCode)
+  }
   const browserPlugin = new DesktopBrowserPlugin(join(app.getAppPath(), 'lib', 'tpcowork-browser', 'desktop.js'), {
     userData: app.getPath('userData'), window: () => mainWindow, hostUrl: () => hostUrl,
   })
@@ -565,6 +583,7 @@ async function main(): Promise<void> {
       },
       stop: async () => {
         analyticsEnabled = false
+        void tpcoworkHub.setReady(false)
         await tpcoworkHub.cancel()
         stopAccount?.()
         try { await host.stop(requireCleanStop) }
@@ -615,7 +634,10 @@ async function main(): Promise<void> {
           // A replacement Host can have a new port, cookie, or boot injections even at the same URL.
           navigation = undefined
           await navigateMain(applicationUrl)
-          if (backend.host !== undefined) updateJournal?.action('workspace-ready')
+          if (backend.host !== undefined) {
+            void tpcoworkHub.setReady(true)
+            updateJournal?.action('workspace-ready')
+          }
         })
         workspaceRecovery = recovery
         void recovery.catch((error: unknown) => { reportFatal(error, 'main') }).finally(() => {
@@ -641,7 +663,10 @@ async function main(): Promise<void> {
         await Promise.all([manager.applyRelease(), prepareHostEnvironment()])
       })
       if (backend.host !== undefined) await openInitialWindow()
-      if (backend.host !== undefined) updateJournal?.action('workspace-ready')
+      if (backend.host !== undefined) {
+        void tpcoworkHub.setReady(true)
+        updateJournal?.action('workspace-ready')
+      }
       // The existing Web document resumes through the boot IPC response.
     })().catch((error: unknown) => {
       updateJournal?.action('workspace-failed')
@@ -1334,10 +1359,6 @@ async function main(): Promise<void> {
   }
 
   if (app.isPackaged || process.env.DSH_DESKTOP_DEV_APP === '1') app.setAsDefaultProtocolClient('dsh')
-  app.on('open-url', (event, url) => {
-    event.preventDefault()
-    if (url === 'dsh://open' || url === 'dsh://open/') focusPrimaryWindow()
-  })
 
   app.on('activate', (_event, hasVisibleWindows) => {
     if (!hasVisibleWindows) focusPrimaryWindow()
@@ -1446,17 +1467,27 @@ async function main(): Promise<void> {
   publishUpdate(updateState)
 }
 
-const ownsDesktopInstance = claimDesktopSingleInstance(app, () => { focusPrimaryWindow() })
-
-if (ownsDesktopInstance) void app.whenReady().then(main).catch(async (error: unknown) => {
-  const message = error instanceof Error ? error.message : String(error)
-  console.error(error)
-  const diagnosticFile = process.env.DSH_DESKTOP_DIAGNOSTIC_FILE
-  if (diagnosticFile !== undefined) {
-    await writeFile(diagnosticFile, `${error instanceof Error ? error.stack ?? message : message}\n`).catch(() => undefined)
-  }
-  reportFatal(error, 'main')
-}).catch((error: unknown) => {
-  console.error(error)
-  app.exit(1)
+const ownsDesktopInstance = claimDesktopSingleInstance(app, (commandLine) => {
+  if (!handleProtocolAction(findDesktopProtocolAction(commandLine))) focusPrimaryWindow()
 })
+
+if (ownsDesktopInstance) {
+  const startupProtocolAction = findDesktopProtocolAction(process.argv)
+  if (startupProtocolAction?.kind === 'auth') dispatchProtocolAuth(startupProtocolAction.code)
+  app.on('open-url', (event, url) => {
+    event.preventDefault()
+    handleProtocolAction(parseDesktopProtocolUrl(url))
+  })
+  void app.whenReady().then(main).catch(async (error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error)
+    console.error(error)
+    const diagnosticFile = process.env.DSH_DESKTOP_DIAGNOSTIC_FILE
+    if (diagnosticFile !== undefined) {
+      await writeFile(diagnosticFile, `${error instanceof Error ? error.stack ?? message : message}\n`).catch(() => undefined)
+    }
+    reportFatal(error, 'main')
+  }).catch((error: unknown) => {
+    console.error(error)
+    app.exit(1)
+  })
+}
