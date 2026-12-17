@@ -9,7 +9,7 @@ import { syncNativeTheme } from './preload-theme.ts'
 import { syncWindowsAppearance } from './preload-windows.ts'
 import { installMandatoryUpdateOverlay } from './preload-mandatory-overlay.ts'
 import { createDesktopBrowserBridge, createDesktopBrowserAutomation } from './preload-browser.ts'
-import { TPCOWORK_HUB_IPC, type TpcoworkHubAccountState } from './tpcoworkhub-protocol.ts'
+import { TPCOWORK_HUB_IPC, type TpcoworkHubAccountState, type TpcoworkHubInstallUpdateResult } from './tpcoworkhub-protocol.ts'
 
 function createProductApi(): DshDesktopProductApi {
   return {
@@ -21,6 +21,7 @@ function createProductApi(): DshDesktopProductApi {
       start: () => ipcRenderer.invoke(TPCOWORK_HUB_IPC.start) as Promise<TpcoworkHubAccountState>,
       cancel: () => ipcRenderer.invoke(TPCOWORK_HUB_IPC.cancel) as Promise<TpcoworkHubAccountState>,
       signOut: () => ipcRenderer.invoke(TPCOWORK_HUB_IPC.signOut) as Promise<TpcoworkHubAccountState>,
+      installUpdate: version => ipcRenderer.invoke(TPCOWORK_HUB_IPC.installUpdate, version) as Promise<TpcoworkHubInstallUpdateResult>,
       subscribe(listener) {
         const receive = (_event: Electron.IpcRendererEvent, state: TpcoworkHubAccountState): void => {
           try { listener(state) }

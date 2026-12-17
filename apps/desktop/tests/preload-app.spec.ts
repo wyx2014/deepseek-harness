@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { installMandatoryUpdateOverlay } from '../src/preload-mandatory-overlay.ts'
 import { syncWindowsAppearance } from '../src/preload-windows.ts'
 import { DESKTOP_IPC, type DshDesktopProductApi } from '../src/ipc.ts'
+import { TPCOWORK_HUB_IPC } from '../src/tpcoworkhub-protocol.ts'
 
 const electron = vi.hoisted(() => ({
   contextBridge: { exposeInMainWorld: vi.fn() },
@@ -35,6 +36,17 @@ it('exposes onboarding size activation to the application document', async () =>
   api.setActive(true)
   api.setActive(false)
   expect(electron.ipcRenderer.send.mock.calls).toEqual([[DESKTOP_IPC.onboardingActive, true], [DESKTOP_IPC.onboardingActive, false]])
+})
+
+it('exposes tpcoworkHub.installUpdate only to the application main frame', async () => {
+  vi.stubGlobal('location', new URL('dsh-app://app/index.html'))
+  electron.ipcRenderer.invoke.mockResolvedValueOnce({ ok: true, mode: 'launched', installerPath: '/tmp/setup.exe' })
+  await import('../src/preload-app.ts')
+  const api = electron.contextBridge.exposeInMainWorld.mock.calls.find(([name]) => name === 'dshDesktop')?.[1] as DshDesktopProductApi
+  await expect(api.tpcoworkHub.installUpdate('1.2.3')).resolves.toEqual({
+    ok: true, mode: 'launched', installerPath: '/tmp/setup.exe',
+  })
+  expect(electron.ipcRenderer.invoke).toHaveBeenCalledExactlyOnceWith(TPCOWORK_HUB_IPC.installUpdate, '1.2.3')
 })
 
 it('limits product documents to update status and a native confirmation action', async () => {

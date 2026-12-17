@@ -305,3 +305,93 @@ it('clears queued codes and awaits active handleProtocolAuth before disposing th
     expect(await plugin.handleProtocolAuth(HANDOFF_C)).toBeUndefined()
   } finally { await rm(root, { recursive: true, force: true }) }
 })
+
+it('delegates installUpdate and forwards updater callbacks to the native adapter', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'desktop-tpcoworkhub-install-update-'))
+  try {
+    const path = join(root, 'desktop.mjs')
+    await writeFile(path, `export function createDesktopTpcoworkHub(options) {
+      const state = async () => ({ status: 'signed_out', phase: 'idle' });
+      return {
+        state, start: state, cancel: state, signOut: state,
+        installUpdate: async (version) => {
+          if (version === 'reveal') {
+            options.revealInstaller?.('/tmp/TP-Cowork.dmg');
+            return { ok: true, mode: 'revealed', installerPath: '/tmp/TP-Cowork.dmg' };
+          }
+          await options.quitAndLaunchUpdater?.(() => { options.changed({ status: 'signed_in', phase: 'idle' }); });
+          return { ok: true, mode: 'launched', installerPath: '/tmp/TP-Cowork-' + version + '.exe' };
+        },
+        dispose: async () => {},
+      };
+    }`)
+    const revealInstaller = vi.fn()
+    const changed = vi.fn()
+    const quitAndLaunchUpdater = vi.fn(async (launch: () => void) => { launch() })
+    const plugin = new DesktopTpcoworkHubPlugin(path, {
+      ...options, changed, quitAndLaunchUpdater, revealInstaller,
+    })
+    expect(await plugin.installUpdate('reveal')).toEqual({
+      ok: true, mode: 'revealed', installerPath: '/tmp/TP-Cowork.dmg',
+    })
+    expect(revealInstaller).toHaveBeenCalledExactlyOnceWith('/tmp/TP-Cowork.dmg')
+    expect(await plugin.installUpdate('1.2.3')).toEqual({
+      ok: true, mode: 'launched', installerPath: '/tmp/TP-Cowork-1.2.3.exe',
+    })
+    expect(quitAndLaunchUpdater).toHaveBeenCalledOnce()
+    expect(changed).toHaveBeenCalledExactlyOnceWith({ status: 'signed_in', phase: 'idle' })
+    await plugin.dispose()
+    expect(await plugin.installUpdate('1.2.3')).toEqual({ ok: false, error: 'unsupported' })
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+it('returns unsupported without throwing when payload is missing or older plugin omits installUpdate', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'desktop-tpcoworkhub-install-legacy-'))
+  try {
+    const path = join(root, 'desktop.mjs')
+    await writeFile(path, `export function createDesktopTpcoworkHub() {
+      const state = async () => ({ status: 'signed_out', phase: 'idle' });
+      return { state, start: state, cancel: state, signOut: state, dispose: async () => {} };
+    }`)
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const legacy = new DesktopTpcoworkHubPlugin(path, options)
+      expect(await legacy.installUpdate('1.2.3')).toEqual({ ok: false, error: 'unsupported' })
+      expect(error).not.toHaveBeenCalled()
+      await legacy.dispose()
+
+      const missing = new DesktopTpcoworkHubPlugin('/missing/tpcoworkhub/desktop.js', options)
+      expect(await missing.installUpdate('1.2.3')).toEqual({ ok: false, error: 'unsupported' })
+      expect(error).toHaveBeenCalledOnce()
+      await missing.dispose()
+    } finally { error.mockRestore() }
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+it('catches unexpected native installUpdate exceptions without throwing into the caller', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'desktop-tpcoworkhub-install-error-'))
+  try {
+    const path = join(root, 'desktop.mjs')
+    await writeFile(path, `export function createDesktopTpcoworkHub() {
+      let attempt = 0;
+      const state = async () => ({ status: 'signed_out', phase: 'idle' });
+      return {
+        state, start: state, cancel: state, signOut: state,
+        installUpdate: async () => {
+          attempt += 1;
+          if (attempt === 1) throw new Error('checksum mismatch');
+          throw 'opaque failure';
+        },
+        dispose: async () => {},
+      };
+    }`)
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const plugin = new DesktopTpcoworkHubPlugin(path, options)
+      expect(await plugin.installUpdate('1.2.3')).toEqual({ ok: false, error: 'checksum mismatch' })
+      expect(await plugin.installUpdate('1.2.3')).toEqual({ ok: false, error: 'failed' })
+      expect(error).toHaveBeenCalledTimes(2)
+      await plugin.dispose()
+    } finally { error.mockRestore() }
+  } finally { await rm(root, { recursive: true, force: true }) }
+})

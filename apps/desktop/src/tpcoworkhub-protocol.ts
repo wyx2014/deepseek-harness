@@ -1,7 +1,7 @@
 /** Private TP Cowork Hub bridge; credentials never cross into the application renderer. */
 export const TPCOWORK_HUB_IPC = {
   state: 'tpcoworkhub:state', start: 'tpcoworkhub:start', cancel: 'tpcoworkhub:cancel',
-  signOut: 'tpcoworkhub:sign-out', changed: 'tpcoworkhub:changed',
+  signOut: 'tpcoworkhub:sign-out', changed: 'tpcoworkhub:changed', installUpdate: 'tpcoworkhub:install-update',
 } as const
 
 /** Safe account and authentication progress for the sidebar. */
@@ -10,6 +10,14 @@ export interface TpcoworkHubAccountState {
   readonly phase: 'idle' | 'waiting' | 'committing'
   readonly user?: { readonly id: string; readonly username: string; readonly name?: string }
   readonly error?: 'failed' | 'timeout'
+}
+
+/** Result of delegating a verified local update installation to the optional native plugin. */
+export interface TpcoworkHubInstallUpdateResult {
+  readonly ok: boolean
+  readonly mode?: 'launched' | 'revealed'
+  readonly error?: string
+  readonly installerPath?: string
 }
 
 /** Website authentication operations available to the primary application document. */
@@ -22,6 +30,8 @@ export interface DesktopTpcoworkHubApi {
   cancel(): Promise<TpcoworkHubAccountState>
   /** @returns the state after deleting the shared Host session. */
   signOut(): Promise<TpcoworkHubAccountState>
+  /** @param version - target version to install. @returns install handoff outcome. */
+  installUpdate(version: string): Promise<TpcoworkHubInstallUpdateResult>
   /** @param listener - receives account changes. @returns listener disposer. */
   subscribe(listener: (state: TpcoworkHubAccountState) => void): () => void
 }

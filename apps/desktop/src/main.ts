@@ -457,6 +457,7 @@ async function main(): Promise<void> {
   let hostUrl: string | undefined
   let hostCookie: string | undefined
   let hostFetch: ReturnType<typeof authenticatedHostFetch> | undefined
+  let pendingUpdaterLaunch: (() => void) | undefined
   const tpcoworkHub = new DesktopTpcoworkHubPlugin(join(app.getAppPath(), 'lib', 'tpcoworkhub', 'desktop.js'), {
     owner: () => mainWindow, hostUrl: () => hostUrl, send: async (url, init) => {
       if (hostFetch === undefined) throw new Error('Desktop Host is unavailable')
@@ -466,6 +467,12 @@ async function main(): Promise<void> {
       if (mainWindow === undefined || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return
       mainWindow.webContents.send(TPCOWORK_HUB_IPC.changed, state)
     },
+    quitAndLaunchUpdater: (launch) => {
+      if (quitting || shellInstallerOwnsQuit) return Promise.resolve()
+      pendingUpdaterLaunch = launch
+      return finishQuit()
+    },
+    revealInstaller: (filePath) => { shell.showItemInFolder(filePath) },
   }, false)
   dispatchProtocolAuth = (code) => {
     if (!quitting) void tpcoworkHub.handleProtocolAuth(code)
@@ -815,6 +822,13 @@ async function main(): Promise<void> {
   ] as const) {
     ipcMain.handle(channel, (event) => { assertProductSender(event); return operation() })
   }
+  ipcMain.handle(TPCOWORK_HUB_IPC.installUpdate, (event, version: unknown) => {
+    assertProductSender(event)
+    if (typeof version !== 'string' || version.trim() === '' || version.length > 64) {
+      throw new Error('dsh desktop: invalid update version')
+    }
+    return tpcoworkHub.installUpdate(version)
+  })
   ipcMain.handle(DESKTOP_IPC.browserAcquire, (event, workspace: unknown) => {
     assertProductSender(event)
     return browserGuests.acquire(event.sender, workspace)
@@ -1367,7 +1381,7 @@ async function main(): Promise<void> {
     if (process.platform !== 'darwin') app.quit()
   })
   if (process.platform !== 'win32') powerMonitor.on('shutdown', () => { sessionEnding = true })
-  const finishQuit = (): void => {
+  const finishQuit = (): Promise<void> => {
     quitting = true
     shuttingDown = true
     updateJournal?.action('quit-requested')
@@ -1385,10 +1399,18 @@ async function main(): Promise<void> {
       try { await tpcoworkHub.dispose(); await backend.close() }
       finally { await browserPlugin.dispose() }
     }
-    void Promise.all([Promise.resolve(mandatoryPolicy?.dispose()).then(() => policyAuth?.dispose()), closeBackend(),
+    return Promise.all([Promise.resolve(mandatoryPolicy?.dispose()).then(() => policyAuth?.dispose()), closeBackend(),
       // A Platform cleanup failure is logged without cutting the remaining Host shutdown short.
       platformView.dispose().catch((error: unknown) => { console.error(error) })])
-      .catch((error: unknown) => { console.error(error) }).finally(() => { app.quit() })
+      .catch((error: unknown) => { console.error(error) }).finally(() => {
+        const launch = pendingUpdaterLaunch
+        pendingUpdaterLaunch = undefined
+        if (launch !== undefined) {
+          try { launch() }
+          catch (error: unknown) { console.error('Desktop updater launch failed', error) }
+        }
+        app.quit()
+      }).then(() => undefined)
   }
   app.on('before-quit', (event) => {
     if (shellInstallerOwnsQuit) {
@@ -1405,13 +1427,13 @@ async function main(): Promise<void> {
     }
     if (quitting) return
     event.preventDefault()
-    if (skipQuitConfirmation || sessionEnding) { finishQuit(); return }
+    if (skipQuitConfirmation || sessionEnding) { void finishQuit(); return }
     void quitConfirmation.confirm().then((approved) => {
       if (quitting || shellInstallerOwnsQuit) return
-      if (approved) { finishQuit(); return }
+      if (approved) { void finishQuit(); return }
       // A quit that started from closing the welcome window destroyed it; a cancelled quit needs it back.
       if (!enteredWorkspace && !recovery.active) void showWelcome().catch((error: unknown) => { reportFatal(error, 'main') })
-    }).catch((error: unknown) => { console.error(error); if (!quitting && !shellInstallerOwnsQuit) finishQuit() })
+    }).catch((error: unknown) => { console.error(error); if (!quitting && !shellInstallerOwnsQuit) void finishQuit() })
   })
 
   mainWindow = createMainWindow()
