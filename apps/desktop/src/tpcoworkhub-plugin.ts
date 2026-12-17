@@ -2,7 +2,7 @@
 import { access } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 import type { BrowserWindow } from 'electron'
-import type { TpcoworkHubAccountState } from './tpcoworkhub-protocol.ts'
+import type { TpcoworkHubAccountState, TpcoworkHubInstallUpdateResult } from './tpcoworkhub-protocol.ts'
 
 const unavailable = (): TpcoworkHubAccountState => ({ status: 'unavailable', phase: 'idle', error: 'failed' })
 
@@ -21,6 +21,8 @@ export interface DesktopTpcoworkHubExtension {
   signOut(): Promise<TpcoworkHubAccountState>
   /** Optional `dsh://auth` handoff entry; omitted by older installed plugins. */
   handleProtocolAuth?(code: string): Promise<TpcoworkHubAccountState>
+  /** Optional local update installation entry; omitted by older installed plugins. */
+  installUpdate?(version: string): Promise<TpcoworkHubInstallUpdateResult>
   dispose(): Promise<void>
 }
 
@@ -30,6 +32,8 @@ export interface DesktopTpcoworkHubPluginOptions {
   readonly hostUrl: () => string | undefined
   readonly send: (url: string, init: RequestInit) => Promise<Response>
   readonly changed: (state: TpcoworkHubAccountState) => void
+  readonly quitAndLaunchUpdater?: (launch: () => void) => Promise<void>
+  readonly revealInstaller?: (filePath: string) => void
 }
 
 function isExtension(value: unknown): value is DesktopTpcoworkHubExtension {
@@ -128,6 +132,26 @@ export class DesktopTpcoworkHubPlugin {
   start(): Promise<TpcoworkHubAccountState> { return this.run(extension => extension.start()) }
   cancel(): Promise<TpcoworkHubAccountState> { return this.run(extension => extension.cancel()) }
   signOut(): Promise<TpcoworkHubAccountState> { return this.run(extension => extension.signOut()) }
+
+  private isDisposed(): boolean { return this.disposed }
+
+  /**
+   * Delegate verified local update installation to the optional native plugin.
+   * @param version - Target release version string.
+   * @returns plugin handoff result, or `{ ok: false, error: 'unsupported' }` when unavailable.
+   */
+  async installUpdate(version: string): Promise<TpcoworkHubInstallUpdateResult> {
+    if (this.isDisposed()) return { ok: false, error: 'unsupported' }
+    let extension: DesktopTpcoworkHubExtension
+    try { extension = this.extension ?? await this.load() }
+    catch (error) { console.error('Desktop TP Cowork Hub adapter failed', error); return { ok: false, error: 'unsupported' } }
+    if (this.isDisposed() || typeof extension.installUpdate !== 'function') return { ok: false, error: 'unsupported' }
+    try { return await extension.installUpdate(version) }
+    catch (error) {
+      console.error('Desktop TP Cowork Hub update install failed', error)
+      return { ok: false, error: error instanceof Error && error.message !== '' ? error.message : 'failed' }
+    }
+  }
 
   /**
    * Update whether Host dependencies are ready to process `dsh://auth` handoff codes.
