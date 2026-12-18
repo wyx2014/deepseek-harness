@@ -32,6 +32,7 @@ import { CapabilityReference, capabilityReferenceRule, type CapabilityReferenceI
 import { ApprovalCommand } from './chat/ApprovalCommand.tsx'
 import { ChatView } from './chat/ChatView.tsx'
 import { ChatFlow } from './chat/ChatFlow.tsx'
+import { DefaultRunningStatus } from './chat/RunningStatus.tsx'
 import { registerChatNodeRenderers } from './chat/register-node-renderers.ts'
 import { UserContent } from './chat/UserContent.tsx'
 import { ActivityPill, UsagePill } from './chat/StatsPills.tsx'
@@ -252,6 +253,7 @@ export function apply(ctx: Context): void {
     name: 'conversation.chat.flow', locale: NS, store: chatStore,
     children: {
       'conversation.chat.node': { kind: 'keyed', scope: 'session', inject: CHAT_NODE_INJECT },
+      'conversation.chat.running-status': { kind: 'single', scope: 'session' },
     },
     inject: (sessionId: SessionId): ChatFlowDataInjected => {
       const binding = ctx.sessions.binding(sessionId)
@@ -259,6 +261,12 @@ export function apply(ctx: Context): void {
       return nodeSources(binding)
     },
   }, ChatFlow))
+
+  ctx.slots.inject('conversation.chat.running-status', () => ctx.slots.register({
+    name: 'conversation.chat.running-status',
+    priority: 100,
+    locale: NS,
+  }, DefaultRunningStatus))
 
   ctx.slots.inject('conversation.view', () => {
     const disposeView = ctx.slots.register({
