@@ -12,7 +12,7 @@ import type {
   AssistantMessageNode, ChatFlowHookContext, ChatFlowOwnerProps, ChatFlowSlotProps,
   ChatNode, ChatNodeHookContext, ChatNodeOwnerProps, ChatSnapshot,
   ChatViewSlotProps, CommandNode, CompactionSummaryNode, ContextMessageNode, ConversationNode,
-  LegacyConversationSlice, ModelRetryNode, StartedToolCall, SteeringMessageNode,
+  LegacyConversationSlice, ModelRetryNode, RunningStatusOwnerProps, StartedToolCall, SteeringMessageNode,
   ToolCallBlock, ToolResultNode, TurnErrorNode, TurnMaxTokensNode,
   TranscriptViewMode, UserContentInput, UserMessageNode,
 } from '@deepseek-ai/dsh-client-ui-chat/client'
@@ -39,6 +39,7 @@ import { derivePresentationPolicy, type CollapseTiming } from '../src/client/pre
 import { CHAT_FLOW_INJECT, CHAT_NODE_INJECT } from '../src/client/apply.ts'
 import { ChatView } from '../src/client/chat/ChatView.tsx'
 import { ChatFlow } from '../src/client/chat/ChatFlow.tsx'
+import { DefaultRunningStatus } from '../src/client/chat/RunningStatus.tsx'
 import { en, zh } from '../src/client/locale.ts'
 import { AssistantNodeView } from '../src/client/chat/AssistantNodeView.tsx'
 import { CommandNodeView, ManualCompactionNodeView } from '../src/client/chat/CommandNodeView.tsx'
@@ -446,6 +447,10 @@ function makeHarness(
     if (key === 'conversation.chat.node') {
       return renderNodeSlot(key, owner as RoutedChatNodeOwner, opts as Parameters<NodeRenderer>[2])
     }
+    if (key === 'conversation.chat.running-status') {
+      const { renderSlot: _rootRenderSlot, __renders: _rootRenders, ...shared } = props
+      return <DefaultRunningStatus {...shared} {...owner as RunningStatusOwnerProps} />
+    }
     throw new Error(`Undeclared flow child: ${key}`)
   }
   const renderFactorySlot: PropsRenderFactories['renderFactorySlot'] = (name, owner) => {
@@ -601,7 +606,7 @@ function turnProcessControl(container: HTMLElement): HTMLButtonElement | null {
 }
 
 function runningContent(container: HTMLElement): HTMLElement | null {
-  return container.querySelector<HTMLElement>('[data-chat-running] > :last-child')
+  return container.querySelector<HTMLElement>('[data-chat-running] [data-shimmer="true"]')
 }
 
 function withClock(time: number, run: () => void): () => void {
@@ -4397,7 +4402,7 @@ describe('ChatView', () => {
     const status = column.querySelector('[data-chat-running]')
     expect(column.lastElementChild).toBe(status)
     expect(within(status as HTMLElement).getByRole('status').textContent).toBe('深度求索中')
-    expect(status?.lastElementChild?.textContent).toBe('深度求索中')
+    expect(runningContent(view.container)?.textContent).toBe('深度求索中')
     const icon = status?.querySelector('svg')?.parentElement
     expect(icon?.getAttribute('aria-hidden')).toBe('true')
     expect(icon?.firstElementChild?.tagName).toBe('SPAN')

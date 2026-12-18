@@ -329,6 +329,12 @@ export interface ChatViewInjected {
   fileMentions: (owner: TurnTailOwnerProps) => MarkdownFileMentions | undefined
 }
 
+/** Owner currency of the running status content beside the whale indicator. */
+export interface RunningStatusOwnerProps {
+  /** Start timestamp of the currently open Turn when available. */
+  readonly startTime: number | undefined
+}
+
 /** Existing Session-owned node sources shared by the view and its flow renderer. */
 export type ChatFlowDataInjected = Pick<ChatViewInjected, 'hooks' | 'keyedHooks'>
 
@@ -344,7 +350,7 @@ export interface ChatFlowOwnerProps extends Pick<ChatNodeOwnerProps,
 /** Full props of the Chat-owned flow renderer. */
 export type ChatFlowSlotProps =
   PropsRuntime<'conversation.chat.flow'>
-  & PropsRenderSlots<'conversation.chat.node'>
+  & PropsRenderSlots<'conversation.chat.node' | 'conversation.chat.running-status'>
   & PropsRenderFactories
   & PropsStore<ChatStore>
   & InjectFace<ChatFlowDataInjected>
@@ -397,6 +403,16 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
       owner: ChatFlowOwnerProps
       hookContext: ChatFlowHookContext
       inject: ChatFlowInjected
+    }
+    /**
+     * Content beside the running whale indicator while a Session is active. The
+     * default entry registers at priority 100 and shows the localized running copy
+     * and elapsed-turn timer; smaller priority values replace it.
+     */
+    'conversation.chat.running-status': {
+      readonly kind: 'single'
+      readonly scope: 'session'
+      readonly owner: RunningStatusOwnerProps
     }
     /**
      * Final Chat node renderer, keyed by `ChatNodeKind`. The component receives
