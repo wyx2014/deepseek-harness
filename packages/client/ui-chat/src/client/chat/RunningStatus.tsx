@@ -15,7 +15,7 @@ interface RunningStatusProps {
 type DefaultRunningStatusProps = PropsRuntime<'conversation.chat.running-status'> & PropsLocale<'chat'>
 
 /**
- * Show the running shell and delegate status text to the replaceable single slot.
+ * Show the running shell and delegate the indicator and text to the replaceable single slot.
  * @param props - Current Turn start time and flow slot renderer.
  * @returns the blue running indicator; mount only while the Session is running.
  */
@@ -24,7 +24,6 @@ export const RunningStatus = memo(function RunningStatus({ startTime, renderSlot
     <div className={css.running} data-chat-running>
       <span className={css.runningDivider} aria-hidden="true" />
       <span className={css.runningContent}>
-        <RunningWhaleTail />
         {renderSlot('conversation.chat.running-status', { startTime })}
       </span>
     </div>
@@ -34,7 +33,7 @@ export const RunningStatus = memo(function RunningStatus({ startTime, renderSlot
 /**
  * Show live elapsed time after the current Turn's content without announcing ticks.
  * @param props - Current Turn start time and localized copy.
- * @returns the default localized running text and screen-reader status.
+ * @returns the default whale indicator, screen-reader status, and localized running text.
  */
 export const DefaultRunningStatus = memo(function DefaultRunningStatus({ startTime, t }: DefaultRunningStatusProps) {
   const [now, setNow] = useState(Date.now)
@@ -49,6 +48,7 @@ export const DefaultRunningStatus = memo(function DefaultRunningStatus({ startTi
   })
   return (
     <>
+      <RunningWhaleTail />
       <span className={a11yCss.visuallyHidden} role="status" aria-live="polite" aria-atomic="true">{t('chat.deepDiving')}</span>
       <TextShimmer active className={css.runningText}>{label}</TextShimmer>
     </>

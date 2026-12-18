@@ -329,7 +329,7 @@ export interface ChatViewInjected {
   fileMentions: (owner: TurnTailOwnerProps) => MarkdownFileMentions | undefined
 }
 
-/** Owner currency of the running status content beside the whale indicator. */
+/** Owner currency of the running status indicator and copy. */
 export interface RunningStatusOwnerProps {
   /** Start timestamp of the currently open Turn when available. */
   readonly startTime: number | undefined
@@ -405,9 +405,10 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
       inject: ChatFlowInjected
     }
     /**
-     * Content beside the running whale indicator while a Session is active. The
-     * default entry registers at priority 100 and shows the localized running copy
-     * and elapsed-turn timer; smaller priority values replace it.
+     * Running indicator and status copy shown while a Session is active. The
+     * default entry registers at priority 100 with the whale icon, screen-reader
+     * status, localized running copy, and elapsed-turn timer; smaller priority
+     * values replace both the icon and text.
      */
     'conversation.chat.running-status': {
       readonly kind: 'single'

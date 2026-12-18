@@ -168,17 +168,24 @@ describe('RunningStatus', () => {
     expect(shimmer.textContent).not.toBe(firstTimed)
   })
 
-  it('lets a lower-priority plugin replace the text region while preserving the shell, divider, and whale', async () => {
+  it('lets a lower-priority plugin replace both the icon and text while preserving the shell, divider, and content container', async () => {
     const b = await slotBench('zh')
     const running = b.view.container.querySelector('[data-chat-running]')!
     const divider = running.firstElementChild as HTMLElement
+    const contentContainer = running.lastElementChild as HTMLElement
+    expect(running.children).toHaveLength(2)
     expect(divider.getAttribute('aria-hidden')).toBe('true')
-    const icon = running.querySelector('svg')?.parentElement
+    const icon = contentContainer.querySelector('svg')?.parentElement
     expect(icon?.getAttribute('aria-hidden')).toBe('true')
-    expect(running.querySelector('[data-shimmer="true"]')?.textContent).toBe('深度求索中')
+    expect(contentContainer.querySelector('[data-shimmer="true"]')?.textContent).toBe('深度求索中')
 
     function CustomStatus({ startTime }: PropsRuntime<'conversation.chat.running-status'>) {
-      return <span data-testid="custom-status">custom:{startTime ?? 'none'}</span>
+      return (
+        <>
+          <span data-testid="custom-icon" aria-hidden="true">*</span>
+          <span data-testid="custom-status">custom:{startTime ?? 'none'}</span>
+        </>
+      )
     }
 
     const plugin = await b.runtime.mount({
@@ -191,11 +198,18 @@ describe('RunningStatus', () => {
       },
     })
 
-    expect(b.view.getByTestId('custom-status').textContent).toBe('custom:none')
+    const customIcon = b.view.getByTestId('custom-icon')
+    const customStatus = b.view.getByTestId('custom-status')
+    expect(customIcon.textContent).toBe('*')
+    expect(customStatus.textContent).toBe('custom:none')
+    expect(running.querySelector('svg')).toBeNull()
     expect(running.querySelector('[data-shimmer="true"]')).toBeNull()
     expect(within(running as HTMLElement).queryByRole('status')).toBeNull()
+    expect(running.children).toHaveLength(2)
     expect(running.firstElementChild).toBe(divider)
-    expect(running.querySelector('svg')?.parentElement).toBe(icon)
+    expect(running.lastElementChild).toBe(contentContainer)
+    expect(contentContainer.contains(customIcon)).toBe(true)
+    expect(contentContainer.contains(customStatus)).toBe(true)
 
     await b.runtime.sessions.appendEvent(SID, {
       type: 'event',
@@ -204,8 +218,10 @@ describe('RunningStatus', () => {
     expect(b.view.getByTestId('custom-status').textContent).toBe('custom:1000')
 
     await plugin.dispose()
+    expect(b.view.queryByTestId('custom-icon')).toBeNull()
     expect(b.view.queryByTestId('custom-status')).toBeNull()
-    expect(running.querySelector('[data-shimmer="true"]')?.textContent).toMatch(/^深度求索中，用时 \d+秒 ···$/)
+    expect(contentContainer.querySelector('svg')?.parentElement?.getAttribute('aria-hidden')).toBe('true')
+    expect(contentContainer.querySelector('[data-shimmer="true"]')?.textContent).toMatch(/^深度求索中，用时 \d+秒 ···$/)
     expect(within(running as HTMLElement).getByRole('status').textContent).toBe('深度求索中')
   })
 })
