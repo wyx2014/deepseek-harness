@@ -103,7 +103,10 @@ export interface UiWorkspace {
    */
   startSession(workspaceId?: WorkspaceId, options?: StartSessionOptions): void
   /**
-   * Archive a Session and clear it when it is the current selection.
+   * Archive a Session. When it is the current selection in the Conversation view, opens its
+   * Workspace (or a cwd-matched or recent Workspace) with a reusable blank Session, clearing
+   * the main selection when no Workspace exists; while a global panel is active, releases the
+   * background reference without leaving the panel.
    * @param sessionId - Session to archive.
    * @param options - `stopActivity` asks the Host to stop the Session's running work instead of refusing.
    */
@@ -190,6 +193,8 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     readonly attempt: Promise<SessionId>
   }>()
   private readonly lifetime = new AbortController()
+  private activeNavigation: AbortSignal = this.lifetime.signal
+  private leavingArchived: { readonly sessionId: SessionId } | undefined
   private readonly selection = createSnapshotStore<MainSelection>(
     {}, { persist: { name: 'dsh.sessions.current' } },
   )
@@ -217,6 +222,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
       return () => {
         stop()
         this.lifetime.abort()
+        this.leavingArchived = undefined
         const reference = this.mainReference
         this.mainReference = undefined
         reference?.release()
@@ -257,12 +263,13 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   /** Name the first reusable member blank; a requested preset also skips blanks listing another preset. */
   private createInWorkspace(workspace: WorkspaceView, options: Pick<StartSessionOptions, 'agentPreset'>): Promise<SessionId> {
     const archived = this.workspaces.list.getSnapshot().archivedSessionIds
+    const leaving = this.leavingArchived?.sessionId
     const sessions = this.sessions.list.getSnapshot()
     const blank = sessions.ids.find((id) => {
       const summary = sessions.byId[id]
       const listed = summary?.projectionValues?.agentPreset
       return summary !== undefined && summary.blank && summary.cwd === workspace.path
-        && workspace.sessionIds.includes(id) && !archived.includes(id)
+        && workspace.sessionIds.includes(id) && !archived.includes(id) && id !== leaving
         && (options.agentPreset === undefined || typeof listed !== 'string' || listed === options.agentPreset)
     })
     return this.createNamed({
@@ -323,6 +330,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     options: Pick<StartSessionOptions, 'agentPreset' | 'reuseBlank'> = {},
   ): Promise<void> {
     const navigation = AbortSignal.any([this.ctx.layout.beginNavigation(), this.lifetime.signal])
+    this.activeNavigation = navigation
     let sessionId: SessionId
     try {
       sessionId = await this.connectBlank(workspaceId, options)
@@ -402,7 +410,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
 
   async archiveSession(sessionId: SessionId, options: { readonly stopActivity?: boolean } = {}): Promise<void> {
     await this.workspaces.archiveSession(sessionId, options)
-    if (this.mainReference?.sessionId === sessionId) this.clearMain()
+    this.leaveArchivedMain(sessionId)
   }
 
   async unarchiveSession(sessionId: SessionId): Promise<void> {
@@ -515,20 +523,58 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     }
   }
 
-  /** @returns true when an archived current selection was cleared. */
+  /** @returns true when the current selection is archived and being left. */
   private clearArchivedCurrent(): boolean {
     const current = this.mainReference?.sessionId
     if (current === undefined
       || !this.workspaces.list.getSnapshot().archivedSessionIds.includes(current)) return false
-    this.clearMain()
+    this.leaveArchivedMain(current)
     return true
   }
 
-  private clearMain(): void {
+  private leaveArchivedMain(sessionId: SessionId): void {
+    if (this.mainReference?.sessionId !== sessionId) return
+    if (this.leavingArchived?.sessionId === sessionId) return
+    if (this.ctx.layout.panelInfo.getSnapshot().activePanelId !== null) {
+      this.releaseMain()
+      return
+    }
+    const targetWorkspaceId = archivedFallbackWorkspace(
+      sessionId,
+      this.workspaces.list.getSnapshot(),
+      this.sessions.list.getSnapshot(),
+    )
+    if (targetWorkspaceId === undefined) {
+      this.clearMain()
+      return
+    }
+    const transition = { sessionId }
+    this.leavingArchived = transition
+    const opening = this.openWorkspace(targetWorkspaceId, undefined, { reuseBlank: true })
+    const navigation = this.activeNavigation
+    const settle = (failed: boolean, reason?: unknown): void => {
+      if (this.leavingArchived !== transition) return
+      this.leavingArchived = undefined
+      if (failed && !navigation.aborted) console.warn('archived Session fallback failed:', reason)
+      if (navigation.aborted) this.releaseMain()
+      else this.clearMain()
+    }
+    void opening.then(
+      () => { settle(false) },
+      (reason: unknown) => { settle(true, reason) },
+    )
+  }
+
+  private releaseMain(): void {
+    this.leavingArchived = undefined
     const previous = this.mainReference
     this.mainReference = undefined
     this.selection.set({})
     previous?.release()
+  }
+
+  private clearMain(): void {
+    this.releaseMain()
     this.ctx.layout.selectPanel(null)
   }
 
@@ -558,6 +604,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
       reference.release()
       throw error
     }
+    this.leavingArchived = undefined
     const previous = this.mainReference
     this.mainReference = reference
     previous?.release()
@@ -583,6 +630,25 @@ function creationFailureMessage(error: unknown): string {
   const refused = sessionCreateErrorOf(error)
   if (refused !== undefined) return `${refused.rpcError.code}: ${refused.rpcError.message}`
   return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Resolve the Workspace kept open after leaving an archived main Session:
+ * its owning Workspace, or once ready an exact cwd match or the most recent Workspace.
+ */
+function archivedFallbackWorkspace(
+  sessionId: SessionId,
+  workspaces: WorkspaceSnapshot,
+  sessions: SessionListState,
+): WorkspaceId | undefined {
+  const owning = workspaces.items.find(item => item.sessionIds.includes(sessionId))?.workspaceId
+  if (owning !== undefined) return owning
+  if (workspaces.phase !== 'ready') return undefined
+  const cwd = sessions.byId[sessionId]?.cwd
+  const byCwd = cwd === undefined
+    ? undefined
+    : workspaces.items.find(item => item.path === cwd)?.workspaceId
+  return byCwd ?? recentWorkspace(workspaces.items, sessions.byId)
 }
 
 /** Stable tie-breaking follows Host Workspace order. */

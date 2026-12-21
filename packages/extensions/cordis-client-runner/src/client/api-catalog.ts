@@ -366,7 +366,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       },
       {
         signature: 'archiveSession(sessionId: SessionId, options?: { readonly stopActivity?: boolean }): Promise<void>',
-        description: 'Archive a Session and clear it when it is the current selection.',
+        description: 'Archive a Session. When it is the current selection in the Conversation view, opens its Workspace (or a cwd-matched or recent Workspace) with a reusable blank Session, clearing the main selection when no Workspace exists; while a global panel is active, releases the background reference without leaving the panel.',
         parameters: [{ name: 'sessionId', description: 'Session to archive.' }, { name: 'options', description: '`stopActivity` asks the Host to stop the Session\'s running work instead of refusing.' }],
       },
       {

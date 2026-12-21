@@ -287,11 +287,13 @@ function bench(options: BenchOptions = {}) {
   ctx.provide('locale', locale)
   const requestDraftInitialization = vi.fn<SessionInputResolver['requestDraftInitialization']>(() => 'applied')
   if (options.conversation !== false) ctx.provide('conversation', { input: { requestDraftInitialization } })
+  const panelInfo = createSnapshotStore<{ readonly activePanelId: MainPanelId | null }>({ activePanelId: null })
   const layout = new LayoutController({
-    selectPanel: vi.fn(), retainMainPanels: vi.fn(),
+    selectPanel: vi.fn((activePanelId: MainPanelId | null) => { panelInfo.set({ activePanelId }) }),
+    retainMainPanels: vi.fn(),
     setSidebar: vi.fn(), toggleSidebar: vi.fn(), setViewportWidth: vi.fn(),
     setRightbar: vi.fn(), openRightbar: vi.fn(), closeRightbar: vi.fn(),
-  }, () => true, createSnapshotStore({ activePanelId: null }))
+  }, () => true, panelInfo)
   const selectPanel = vi.spyOn(layout, 'selectPanel')
   ctx.provide('layout', layout)
   ctx.effect(() => () => { layout.dispose() })
@@ -1395,12 +1397,27 @@ describe('UiWorkspaceService', () => {
     expect(b.sessions.create).not.toHaveBeenCalled()
   })
 
-  it('clears a selected blank archived by a catalog update without reconnecting', () => {
-    const b = bench()
+  it('opens a fresh Workspace blank instead of re-selecting a blank archived by a catalog update', async () => {
+    const b = bench({
+      sessions: sessionState([summary('blank', { blank: true, cwd: '/w/a' })], 'pending'),
+    })
     b.uiWorkspace.openSession(sid('blank'))
+    const openWorkspace = vi.spyOn(b.uiWorkspace, 'openWorkspace')
+
     b.workspaces.list.set(workspaceState([workspace('a', [sid('blank')])], [sid('blank')]))
+    await vi.waitFor(() => {
+      expect(b.sessions.retain).toHaveBeenLastCalledWith(sid('created-a'), { source: 'mainView' })
+    })
+
+    expect(openWorkspace).toHaveBeenCalledExactlyOnceWith(wid('a'), undefined, { reuseBlank: true })
+    expect(b.sessions.create).toHaveBeenCalledExactlyOnceWith({ workspaceId: wid('a') })
     expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
-    expect(b.sessions.create).not.toHaveBeenCalled()
+
+    // Subsequent catalog updates carrying the same archive set do not loop or reconnect again.
+    b.workspaces.list.set(workspaceState([workspace('a', [sid('blank'), sid('created-a')])], [sid('blank')]))
+    await setImmediate()
+    expect(openWorkspace).toHaveBeenCalledOnce()
+    expect(b.sessions.create).toHaveBeenCalledOnce()
   })
 
   it('does not let a pending startup Workspace replace a manual Session selection', async () => {
@@ -1505,7 +1522,7 @@ describe('UiWorkspaceService', () => {
     expect(b.sessions.retained[0]!.reference.sessionId).toBe(sid('saved'))
   })
 
-  it('clears a selected Session when an external archive snapshot arrives', () => {
+  it('clears a selected Session when an external archive snapshot arrives with no Workspaces', () => {
     const b = bench()
     b.uiWorkspace.openSession(sid('current'))
 
@@ -1515,7 +1532,7 @@ describe('UiWorkspaceService', () => {
     expect(b.selectPanel).toHaveBeenCalledTimes(2)
   })
 
-  it('clears a selected Session after archiving it without an intervening snapshot', async () => {
+  it('clears a selected Session after archiving it without an intervening snapshot when no Workspaces exist', async () => {
     const b = bench()
     b.workspaces.onArchive = async () => {}
     b.uiWorkspace.openSession(sid('current'))
@@ -1524,6 +1541,258 @@ describe('UiWorkspaceService', () => {
 
     expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
     expect(b.selectPanel).toHaveBeenCalledTimes(2)
+  })
+
+  describe('leaving an archived main Session', () => {
+    it.each(['with sibling Sessions', 'as the only Session'] as const)(
+      'keeps the owning Workspace open without flashing or duplicating openWorkspace (%s)',
+      async (caseName) => {
+        const backing = persistSelection({})
+        const created = Promise.withResolvers<SessionId>()
+        const sessionIds = caseName === 'with sibling Sessions' ? [sid('current'), sid('sibling')] : [sid('current')]
+        const summaries = caseName === 'with sibling Sessions'
+          ? [summary('current', { cwd: '/w/a' }), summary('sibling', { cwd: '/w/a' })]
+          : [summary('current', { cwd: '/w/a' })]
+        const b = bench({
+          workspaces: workspaceState([workspace('a', sessionIds), workspace('other')]),
+          sessions: sessionState(summaries, 'pending'),
+          configureSessions: (sessions) => { sessions.create.mockReturnValueOnce(created.promise) },
+        })
+        b.uiWorkspace.openSession(sid('current'))
+        b.sessions.list.set(sessionState(summaries))
+        const openWorkspace = vi.spyOn(b.uiWorkspace, 'openWorkspace')
+        // Mirror ClientWorkspaceModel.archiveSession: archive and pin updates both fire synchronously.
+        b.workspaces.onArchive = async (sessionId) => {
+          b.workspaces.list.update(state => ({
+            ...state,
+            archivedSessionIds: [...state.archivedSessionIds, sessionId],
+          }))
+          b.workspaces.list.update(state => ({
+            ...state,
+            pinnedSessionIds: state.pinnedSessionIds.filter(id => id !== sessionId),
+          }))
+        }
+
+        await b.uiWorkspace.archiveSession(sid('current'))
+
+        // Before creation completes, the previous reference stays intact (no 1-frame empty flash)
+        // and only a single openWorkspace transition runs despite both snapshot and post-await paths.
+        expect(openWorkspace).toHaveBeenCalledExactlyOnceWith(wid('a'), undefined, { reuseBlank: true })
+        expect(b.sessions.retained[0]!.release).not.toHaveBeenCalled()
+        expect(JSON.parse(backing.get('dsh.sessions.current')!)).toEqual({ sessionId: sid('current') })
+
+        created.resolve(sid('fresh-a'))
+        await vi.waitFor(() => {
+          expect(b.sessions.retain).toHaveBeenLastCalledWith(sid('fresh-a'), { source: 'mainView' })
+        })
+        expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
+        expect(JSON.parse(backing.get('dsh.sessions.current')!)).toEqual({ sessionId: sid('fresh-a') })
+      },
+    )
+
+    it('reuses another unarchived blank or creates a fresh blank when archiving the current blank Session', async () => {
+      // With another unarchived blank in the same Workspace, reuse that blank instead of the archived one.
+      const withSiblingBlank = bench({
+        workspaces: workspaceState([workspace('a', [sid('blank-1'), sid('blank-2')])]),
+        sessions: sessionState([
+          summary('blank-1', { blank: true, cwd: '/w/a' }),
+          summary('blank-2', { blank: true, cwd: '/w/a' }),
+        ], 'pending'),
+      })
+      withSiblingBlank.uiWorkspace.openSession(sid('blank-1'))
+      withSiblingBlank.sessions.list.set(sessionState([
+        summary('blank-1', { blank: true, cwd: '/w/a' }),
+        summary('blank-2', { blank: true, cwd: '/w/a' }),
+      ]))
+
+      await withSiblingBlank.uiWorkspace.archiveSession(sid('blank-1'))
+      await vi.waitFor(() => {
+        expect(withSiblingBlank.sessions.retain).toHaveBeenLastCalledWith(sid('blank-2'), { source: 'mainView' })
+      })
+      expect(withSiblingBlank.sessions.create).toHaveBeenCalledExactlyOnceWith({
+        workspaceId: wid('a'), sessionId: sid('blank-2'),
+      })
+
+      // Even without an intervening archive snapshot, archiving the sole blank never names itself for reuse.
+      const soleBlank = bench({
+        workspaces: workspaceState([workspace('a', [sid('sole-blank')])]),
+        sessions: sessionState([summary('sole-blank', { blank: true, cwd: '/w/a' })], 'pending'),
+      })
+      soleBlank.workspaces.onArchive = async () => {}
+      soleBlank.uiWorkspace.openSession(sid('sole-blank'))
+      soleBlank.sessions.list.set(sessionState([summary('sole-blank', { blank: true, cwd: '/w/a' })]))
+
+      await soleBlank.uiWorkspace.archiveSession(sid('sole-blank'))
+      await vi.waitFor(() => {
+        expect(soleBlank.sessions.retain).toHaveBeenLastCalledWith(sid('created-a'), { source: 'mainView' })
+      })
+      expect(soleBlank.sessions.create).toHaveBeenCalledExactlyOnceWith({ workspaceId: wid('a') })
+    })
+
+    it('resolves ungrouped or automation Sessions by exact cwd first, then recent Workspace', async () => {
+      const olderByCwd = workspace('matched', [sid('m1')], '2026-01-01T00:00:00.000Z')
+      const newerWorkspace = workspace('recent', [sid('r1')], '2026-03-01T00:00:00.000Z')
+      const baseSessions = [
+        summary('m1', { cwd: '/w/matched', updatedAt: 10 }),
+        summary('r1', { cwd: '/w/recent', updatedAt: 100 }),
+        summary('automation-matched', { cwd: '/w/matched', updatedAt: 50 }),
+        summary('automation-unmatched', { cwd: '/tmp/elsewhere', updatedAt: 50 }),
+        summary('automation-no-cwd', { updatedAt: 50 }),
+      ]
+      const b = bench({
+        workspaces: workspaceState([olderByCwd, newerWorkspace]),
+        sessions: sessionState(baseSessions, 'pending'),
+      })
+      b.uiWorkspace.openSession(sid('automation-matched'))
+      b.sessions.list.set(sessionState(baseSessions))
+
+      await b.uiWorkspace.archiveSession(sid('automation-matched'))
+      await vi.waitFor(() => {
+        expect(b.sessions.retain).toHaveBeenLastCalledWith(sid('created-matched'), { source: 'mainView' })
+      })
+
+      b.uiWorkspace.openSession(sid('automation-unmatched'))
+      await b.uiWorkspace.archiveSession(sid('automation-unmatched'))
+      await vi.waitFor(() => {
+        expect(b.sessions.retain).toHaveBeenLastCalledWith(sid('created-recent'), { source: 'mainView' })
+      })
+
+      b.uiWorkspace.openSession(sid('automation-no-cwd'))
+      await b.uiWorkspace.archiveSession(sid('automation-no-cwd'))
+      await vi.waitFor(() => {
+        expect(b.sessions.create).toHaveBeenLastCalledWith({ workspaceId: wid('recent') })
+      })
+    })
+
+    it('leaves the current Session and Workspace untouched when archiving a different Session', async () => {
+      const b = bench({
+        workspaces: workspaceState([workspace('a', [sid('current'), sid('other')])]),
+        sessions: sessionState([summary('current', { cwd: '/w/a' }), summary('other', { cwd: '/w/a' })], 'pending'),
+      })
+      b.uiWorkspace.openSession(sid('current'))
+      b.sessions.list.set(sessionState([summary('current', { cwd: '/w/a' }), summary('other', { cwd: '/w/a' })]))
+      b.selectPanel.mockClear()
+      const openWorkspace = vi.spyOn(b.uiWorkspace, 'openWorkspace')
+
+      await b.uiWorkspace.archiveSession(sid('other'))
+
+      expect(openWorkspace).not.toHaveBeenCalled()
+      expect(b.sessions.create).not.toHaveBeenCalled()
+      expect(b.sessions.retained[0]!.release).not.toHaveBeenCalled()
+      expect(b.selectPanel).not.toHaveBeenCalled()
+    })
+
+    it('releases the background main reference without leaving an active global panel', async () => {
+      const backing = persistSelection({})
+      const panel = 'automation' as MainPanelId
+      const b = bench({
+        workspaces: workspaceState([workspace('a', [sid('current')])]),
+        sessions: sessionState([summary('current', { cwd: '/w/a' })], 'pending'),
+      })
+      b.uiWorkspace.openSession(sid('current'))
+      b.sessions.list.set(sessionState([summary('current', { cwd: '/w/a' })]))
+      b.layout.selectPanel(panel)
+      b.selectPanel.mockClear()
+      const openWorkspace = vi.spyOn(b.uiWorkspace, 'openWorkspace')
+
+      await b.uiWorkspace.archiveSession(sid('current'))
+
+      expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
+      expect(JSON.parse(backing.get('dsh.sessions.current')!)).toEqual({})
+      expect(b.layout.panelInfo.getSnapshot().activePanelId).toBe(panel)
+      expect(b.selectPanel).not.toHaveBeenCalled()
+      expect(openWorkspace).not.toHaveBeenCalled()
+    })
+
+    it('opens the Workspace once when repeated external archive snapshots arrive during transition', async () => {
+      const created = Promise.withResolvers<SessionId>()
+      const b = bench({
+        workspaces: workspaceState([workspace('a', [sid('current')])]),
+        sessions: sessionState([summary('current', { cwd: '/w/a' })], 'pending'),
+        configureSessions: (sessions) => { sessions.create.mockReturnValueOnce(created.promise) },
+      })
+      b.uiWorkspace.openSession(sid('current'))
+      b.sessions.list.set(sessionState([summary('current', { cwd: '/w/a' })]))
+      const openWorkspace = vi.spyOn(b.uiWorkspace, 'openWorkspace')
+
+      b.workspaces.list.set(workspaceState([workspace('a', [sid('current')])], [sid('current')]))
+      b.workspaces.list.set(workspaceState([workspace('a', [sid('current')])], [sid('current')]))
+
+      expect(openWorkspace).toHaveBeenCalledExactlyOnceWith(wid('a'), undefined, { reuseBlank: true })
+      created.resolve(sid('replacement'))
+      await vi.waitFor(() => {
+        expect(b.sessions.retain).toHaveBeenLastCalledWith(sid('replacement'), { source: 'mainView' })
+      })
+      expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
+    })
+
+    it('yields silently when a user navigation supersedes the archive fallback', async () => {
+      const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      // 1. User opens another Session while fallback is in flight (late resolve).
+      const pendingResolve = Promise.withResolvers<SessionId>()
+      const bySession = bench({
+        workspaces: workspaceState([workspace('a', [sid('archived'), sid('other')])]),
+        sessions: sessionState([summary('archived'), summary('other')], 'pending'),
+        configureSessions: (sessions) => { sessions.create.mockReturnValueOnce(pendingResolve.promise) },
+      })
+      bySession.uiWorkspace.openSession(sid('archived'))
+      await bySession.uiWorkspace.archiveSession(sid('archived'))
+      bySession.uiWorkspace.openSession(sid('other'))
+      pendingResolve.resolve(sid('late-fallback'))
+      await setImmediate()
+      expect(bySession.sessions.retain.mock.calls.map(([target]) => target)).toEqual([sid('archived'), sid('other')])
+      expect(warning).not.toHaveBeenCalled()
+
+      // 2. User switches to a global panel while fallback is in flight (late resolve and late reject).
+      for (const outcome of ['resolve', 'reject'] as const) {
+        const backing = persistSelection({})
+        const pending = Promise.withResolvers<SessionId>()
+        const panel = 'automation' as MainPanelId
+        const b = bench({
+          workspaces: workspaceState([workspace('a', [sid('archived')])]),
+          sessions: sessionState([summary('archived')], 'pending'),
+          configureSessions: (sessions) => { sessions.create.mockReturnValueOnce(pending.promise) },
+        })
+        b.uiWorkspace.openSession(sid('archived'))
+        await b.uiWorkspace.archiveSession(sid('archived'))
+        b.layout.selectPanel(panel)
+        b.selectPanel.mockClear()
+        if (outcome === 'resolve') pending.resolve(sid('late-fallback'))
+        else pending.reject(new Error('late creation error'))
+        await vi.waitFor(() => {
+          expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
+        })
+        expect(JSON.parse(backing.get('dsh.sessions.current')!)).toEqual({})
+        expect(b.layout.panelInfo.getSnapshot().activePanelId).toBe(panel)
+        expect(b.selectPanel).not.toHaveBeenCalled()
+        expect(b.notify).not.toHaveBeenCalled()
+        expect(warning).not.toHaveBeenCalled()
+      }
+    })
+
+    it('falls back to clearMain when the archive fallback Workspace open fails without supersession', async () => {
+      const backing = persistSelection({})
+      const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const failure = new Error('create refused')
+      const b = bench({
+        workspaces: workspaceState([workspace('a', [sid('current')])]),
+        sessions: sessionState([summary('current', { cwd: '/w/a' })], 'pending'),
+        configureSessions: (sessions) => { sessions.create.mockRejectedValueOnce(failure) },
+      })
+      b.uiWorkspace.openSession(sid('current'))
+      b.sessions.list.set(sessionState([summary('current', { cwd: '/w/a' })]))
+      b.selectPanel.mockClear()
+
+      await b.uiWorkspace.archiveSession(sid('current'))
+      await vi.waitFor(() => {
+        expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
+      })
+
+      expect(warning).toHaveBeenCalledExactlyOnceWith('archived Session fallback failed:', failure)
+      expect(b.notify).toHaveBeenCalledExactlyOnceWith({ kind: 'createFailed', message: 'create refused' })
+      expect(JSON.parse(backing.get('dsh.sessions.current')!)).toEqual({})
+      expect(b.selectPanel).toHaveBeenCalledExactlyOnceWith(null)
+    })
   })
 
   it('forwards archive commands and preserves failures', async () => {
