@@ -32,7 +32,8 @@ export interface DesktopTpcoworkHubPluginOptions {
   readonly hostUrl: () => string | undefined
   readonly send: (url: string, init: RequestInit) => Promise<Response>
   readonly changed: (state: TpcoworkHubAccountState) => void
-  readonly quitAndLaunchUpdater?: (launch: () => void) => Promise<void>
+  readonly quitAndLaunchUpdater?: (launch?: () => Promise<void> | void) => Promise<boolean>
+  readonly openInstaller?: (installerPath: string) => Promise<string>
   readonly revealInstaller?: (filePath: string) => void
 }
 

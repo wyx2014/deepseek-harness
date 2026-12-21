@@ -457,7 +457,7 @@ async function main(): Promise<void> {
   let hostUrl: string | undefined
   let hostCookie: string | undefined
   let hostFetch: ReturnType<typeof authenticatedHostFetch> | undefined
-  let pendingUpdaterLaunch: (() => void) | undefined
+  let pendingUpdaterLaunch: (() => Promise<void> | void) | undefined
   const tpcoworkHub = new DesktopTpcoworkHubPlugin(join(app.getAppPath(), 'lib', 'tpcoworkhub', 'desktop.js'), {
     owner: () => mainWindow, hostUrl: () => hostUrl, send: async (url, init) => {
       if (hostFetch === undefined) throw new Error('Desktop Host is unavailable')
@@ -467,11 +467,12 @@ async function main(): Promise<void> {
       if (mainWindow === undefined || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return
       mainWindow.webContents.send(TPCOWORK_HUB_IPC.changed, state)
     },
-    quitAndLaunchUpdater: (launch) => {
-      if (quitting || shellInstallerOwnsQuit) return Promise.resolve()
+    quitAndLaunchUpdater: async (launch) => {
+      if (quitting || shellInstallerOwnsQuit) return false
       pendingUpdaterLaunch = launch
       return finishQuit()
     },
+    openInstaller: installerPath => shell.openPath(installerPath),
     revealInstaller: (filePath) => { shell.showItemInFolder(filePath) },
   }, false)
   dispatchProtocolAuth = (code) => {
@@ -590,8 +591,10 @@ async function main(): Promise<void> {
       },
       stop: async () => {
         analyticsEnabled = false
-        void tpcoworkHub.setReady(false)
-        await tpcoworkHub.cancel()
+        if (!quitting) {
+          void tpcoworkHub.setReady(false)
+          await tpcoworkHub.cancel()
+        }
         stopAccount?.()
         try { await host.stop(requireCleanStop) }
         catch (error) {
@@ -1381,7 +1384,7 @@ async function main(): Promise<void> {
     if (process.platform !== 'darwin') app.quit()
   })
   if (process.platform !== 'win32') powerMonitor.on('shutdown', () => { sessionEnding = true })
-  const finishQuit = (): Promise<void> => {
+  const finishQuit = async (): Promise<boolean> => {
     quitting = true
     shuttingDown = true
     updateJournal?.action('quit-requested')
@@ -1399,18 +1402,29 @@ async function main(): Promise<void> {
       try { await tpcoworkHub.dispose(); await backend.close() }
       finally { await browserPlugin.dispose() }
     }
-    return Promise.all([Promise.resolve(mandatoryPolicy?.dispose()).then(() => policyAuth?.dispose()), closeBackend(),
-      // A Platform cleanup failure is logged without cutting the remaining Host shutdown short.
-      platformView.dispose().catch((error: unknown) => { console.error(error) })])
-      .catch((error: unknown) => { console.error(error) }).finally(() => {
-        const launch = pendingUpdaterLaunch
-        pendingUpdaterLaunch = undefined
-        if (launch !== undefined) {
-          try { launch() }
-          catch (error: unknown) { console.error('Desktop updater launch failed', error) }
-        }
+    try {
+      await Promise.all([Promise.resolve(mandatoryPolicy?.dispose()).then(() => policyAuth?.dispose()), closeBackend(),
+        // A Platform cleanup failure is logged without cutting the remaining Host shutdown short.
+        platformView.dispose().catch((error: unknown) => { console.error(error) })])
+    } catch (error: unknown) {
+      console.error(error)
+    }
+    const launch = pendingUpdaterLaunch
+    pendingUpdaterLaunch = undefined
+    try { app.releaseSingleInstanceLock() }
+    catch (_error) { /* Single-instance lock release is best-effort during teardown and omitted in partial mocks. */ }
+    if (launch !== undefined) {
+      try { await launch() }
+      catch (error: unknown) {
+        console.error('Desktop updater launch failed', error)
+        await persistCrashReport(error, 'main').catch(() => undefined)
+        dialog.showErrorBox(locale.messages.updateFailedTitle, locale.messages.updateInstallFailed)
         app.quit()
-      }).then(() => undefined)
+        throw error
+      }
+    }
+    app.quit()
+    return true
   }
   app.on('before-quit', (event) => {
     if (shellInstallerOwnsQuit) {
