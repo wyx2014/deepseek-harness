@@ -319,26 +319,44 @@ it('delegates installUpdate and forwards updater callbacks to the native adapter
             options.revealInstaller?.('/tmp/TP-Cowork.dmg');
             return { ok: true, mode: 'revealed', installerPath: '/tmp/TP-Cowork.dmg' };
           }
-          await options.quitAndLaunchUpdater?.(() => { options.changed({ status: 'signed_in', phase: 'idle' }); });
-          return { ok: true, mode: 'launched', installerPath: '/tmp/TP-Cowork-' + version + '.exe' };
+          if (version === 'open') {
+            const error = await options.openInstaller?.('/tmp/TP-Cowork.exe');
+            if (error) return { ok: false, error };
+            const quitOk = await options.quitAndLaunchUpdater?.();
+            return { ok: Boolean(quitOk), mode: 'launched', installerPath: '/tmp/TP-Cowork.exe' };
+          }
+          const quitOk = await options.quitAndLaunchUpdater?.(async () => {
+            await Promise.resolve();
+            options.changed({ status: 'signed_in', phase: 'idle' });
+          });
+          return { ok: Boolean(quitOk), mode: 'launched', installerPath: '/tmp/TP-Cowork-' + version + '.exe' };
         },
         dispose: async () => {},
       };
     }`)
     const revealInstaller = vi.fn()
+    const openInstaller = vi.fn(async () => '')
     const changed = vi.fn()
-    const quitAndLaunchUpdater = vi.fn(async (launch: () => void) => { launch() })
+    const quitAndLaunchUpdater = vi.fn(async (launch?: () => Promise<void> | void) => {
+      await launch?.()
+      return true
+    })
     const plugin = new DesktopTpcoworkHubPlugin(path, {
-      ...options, changed, quitAndLaunchUpdater, revealInstaller,
+      ...options, changed, quitAndLaunchUpdater, openInstaller, revealInstaller,
     })
     expect(await plugin.installUpdate('reveal')).toEqual({
       ok: true, mode: 'revealed', installerPath: '/tmp/TP-Cowork.dmg',
     })
     expect(revealInstaller).toHaveBeenCalledExactlyOnceWith('/tmp/TP-Cowork.dmg')
+    expect(await plugin.installUpdate('open')).toEqual({
+      ok: true, mode: 'launched', installerPath: '/tmp/TP-Cowork.exe',
+    })
+    expect(openInstaller).toHaveBeenCalledExactlyOnceWith('/tmp/TP-Cowork.exe')
+    expect(quitAndLaunchUpdater).toHaveBeenNthCalledWith(1)
     expect(await plugin.installUpdate('1.2.3')).toEqual({
       ok: true, mode: 'launched', installerPath: '/tmp/TP-Cowork-1.2.3.exe',
     })
-    expect(quitAndLaunchUpdater).toHaveBeenCalledOnce()
+    expect(quitAndLaunchUpdater).toHaveBeenCalledTimes(2)
     expect(changed).toHaveBeenCalledExactlyOnceWith({ status: 'signed_in', phase: 'idle' })
     await plugin.dispose()
     expect(await plugin.installUpdate('1.2.3')).toEqual({ ok: false, error: 'unsupported' })

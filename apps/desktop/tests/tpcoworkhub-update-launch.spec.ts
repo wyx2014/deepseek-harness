@@ -24,6 +24,7 @@ const state = await vi.hoisted(async () => {
     isPackaged: true,
     name: 'TP Cowork',
     requestSingleInstanceLock: () => true,
+    releaseSingleInstanceLock: vi.fn(() => { events.push('app.releaseSingleInstanceLock') }),
     setAsDefaultProtocolClient: vi.fn(),
     setAppUserModelId: vi.fn(),
     whenReady: () => Promise.resolve(),
@@ -49,7 +50,10 @@ const state = await vi.hoisted(async () => {
     handlers,
     beforeQuitPrevented: [] as boolean[],
     showWorkspace: vi.fn(),
+    openPath: vi.fn(async () => ''),
     showItemInFolder: vi.fn(),
+    showErrorBox: vi.fn(),
+    writeCrashReport: vi.fn(async () => undefined),
     showMessageBox: vi.fn(async () => ({ response: 1, checkboxChecked: false })),
     inspectQuit: vi.fn(async () => ({ activeTasks: true, scheduledTasks: true })),
     browserDispose: vi.fn(async () => { events.push('browser.dispose') }),
@@ -77,7 +81,7 @@ vi.mock('../src/web-document.ts', async importOriginal => ({
 }))
 vi.mock('../src/crash-report.ts', async importOriginal => ({
   ...await importOriginal<typeof import('../src/crash-report.ts')>(),
-  writeCrashReport: vi.fn(async () => undefined),
+  writeCrashReport: state.writeCrashReport,
   pruneCrashReports: vi.fn(async () => {}),
 }))
 vi.mock('electron', async () => {
@@ -132,7 +136,7 @@ vi.mock('electron', async () => {
       handle: (channel: string, handler: InvokeHandler) => { state.handlers.set(channel, handler) },
       on: vi.fn(),
     },
-    dialog: { showErrorBox: vi.fn(), showMessageBox: state.showMessageBox },
+    dialog: { showErrorBox: state.showErrorBox, showMessageBox: state.showMessageBox },
     Menu: { buildFromTemplate: vi.fn(() => ({ popup: vi.fn() })), setApplicationMenu: vi.fn() },
     nativeImage: {
       createFromPath: (path: string) => ({
@@ -140,7 +144,7 @@ vi.mock('electron', async () => {
         resize: (options: { width: number; height: number }) => ({ path, width: options.width, height: options.height }),
       }),
     },
-    shell: { openExternal: vi.fn(async () => {}), showItemInFolder: state.showItemInFolder },
+    shell: { openExternal: vi.fn(async () => {}), openPath: state.openPath, showItemInFolder: state.showItemInFolder },
   }
 })
 vi.mock('../src/tray.ts', () => ({ DesktopTray: class { relabel() {} dispose() {} }, LINUX_TRAY_ICON_SIZE: 64 }))
@@ -288,6 +292,33 @@ describe('desktop tpcoworkhub update handoff', () => {
     expect(state.app.quit).not.toHaveBeenCalled()
   })
 
+  it('passes openInstaller through to shell.openPath and accepts 64-char versions', async () => {
+    await bootAppWithPlugin(`export function createDesktopTpcoworkHub(options) {
+      const state = async () => ({ status: 'signed_in', phase: 'idle' });
+      return {
+        state, start: state, cancel: state, signOut: state,
+        installUpdate: async (version) => {
+          const installerPath = '/downloads/TP-Cowork-' + version + '.exe';
+          const error = await options.openInstaller?.(installerPath);
+          if (error) return { ok: false, error };
+          return { ok: true, mode: 'launched', installerPath };
+        },
+        dispose: async () => {},
+      };
+    }`)
+    const version = 'v'.repeat(64)
+    state.openPath.mockResolvedValueOnce('')
+    expect(await state.handlers.get(TPCOWORK_HUB_IPC.installUpdate)!(ownedEvent(), version)).toEqual({
+      ok: true, mode: 'launched', installerPath: `/downloads/TP-Cowork-${version}.exe`,
+    })
+    expect(state.openPath).toHaveBeenCalledExactlyOnceWith(`/downloads/TP-Cowork-${version}.exe`)
+    state.openPath.mockResolvedValueOnce('Access is denied')
+    expect(await state.handlers.get(TPCOWORK_HUB_IPC.installUpdate)!(ownedEvent(), '1.2.4')).toEqual({
+      ok: false, error: 'Access is denied',
+    })
+    expect(state.app.quit).not.toHaveBeenCalled()
+  })
+
   it('returns unsupported for older native plugins without installUpdate', async () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
     await bootAppWithPlugin(`export function createDesktopTpcoworkHub() {
@@ -300,23 +331,64 @@ describe('desktop tpcoworkhub update handoff', () => {
     expect(state.app.quit).not.toHaveBeenCalled()
   })
 
-  it('completes graceful shutdown before invoking launch() once and quitting without quit confirmation', async () => {
+  it('releases single-instance lock and quits cleanly when quitAndLaunchUpdater is called without a launcher', async () => {
     const events = state.events
-    const launchHook = vi.fn(() => { events.push('updater.launch') })
+    vi.stubGlobal('__TEST_UPDATER_HOOKS__', { record: (name: string) => { events.push(name) } })
+    await bootAppWithPlugin(`export function createDesktopTpcoworkHub(options) {
+      const state = async () => ({ status: 'signed_in', phase: 'idle' });
+      return {
+        state, start: state, cancel: async () => { globalThis.__TEST_UPDATER_HOOKS__.record('plugin.cancel'); return state(); }, signOut: state,
+        installUpdate: async (version) => {
+          const ok = await options.quitAndLaunchUpdater?.();
+          return { ok, mode: 'launched', installerPath: '/tmp/setup-' + version + '.exe' };
+        },
+        dispose: async () => { globalThis.__TEST_UPDATER_HOOKS__.record('plugin.dispose'); },
+      };
+    }`)
+    state.hostStopGate.resolve(undefined)
+    expect(await state.handlers.get(TPCOWORK_HUB_IPC.installUpdate)!(ownedEvent(), '2.0.0')).toEqual({
+      ok: true, mode: 'launched', installerPath: '/tmp/setup-2.0.0.exe',
+    })
+    expect(state.app.releaseSingleInstanceLock).toHaveBeenCalledOnce()
+    expect(state.app.quit).toHaveBeenCalledOnce()
+    expect(state.beforeQuitPrevented).toEqual([false])
+    expect(events).not.toContain('plugin.cancel')
+    const idx = (name: string): number => events.indexOf(name)
+    expect(idx('plugin.dispose')).toBeLessThan(idx('host.stop.start'))
+    expect(idx('host.stop.done')).toBeLessThan(idx('app.releaseSingleInstanceLock'))
+    expect(idx('app.releaseSingleInstanceLock')).toBeLessThan(idx('app.quit'))
+  })
+
+  it('completes graceful shutdown, releases lock, awaits async launch() once, and returns false on concurrent calls', async () => {
+    const events = state.events
+    const launchGate = Promise.withResolvers<undefined>()
+    const launchStarted = Promise.withResolvers<undefined>()
+    const launchHook = vi.fn(async () => {
+      events.push('updater.launch.start')
+      launchStarted.resolve(undefined)
+      await launchGate.promise
+      events.push('updater.launch.done')
+    })
     const secondLaunchHook = vi.fn(() => { events.push('updater.launch.second') })
-    vi.stubGlobal('__TEST_UPDATER_HOOKS__', { launchHook, secondLaunchHook, record: (name: string) => { events.push(name) } })
+    let secondResult: boolean | undefined
+    vi.stubGlobal('__TEST_UPDATER_HOOKS__', {
+      launchHook,
+      secondLaunchHook,
+      record: (name: string) => { events.push(name) },
+      setSecondResult: (value: boolean) => { secondResult = value },
+    })
 
     await bootAppWithPlugin(`export function createDesktopTpcoworkHub(options) {
       const state = async () => ({ status: 'signed_in', phase: 'idle' });
       return {
-        state, start: state, cancel: state, signOut: state,
+        state, start: state, cancel: async () => { globalThis.__TEST_UPDATER_HOOKS__.record('plugin.cancel'); return state(); }, signOut: state,
         installUpdate: async (version) => {
           const hooks = globalThis.__TEST_UPDATER_HOOKS__;
           const pending = options.quitAndLaunchUpdater?.(hooks.launchHook);
-          // A second call while quitting must be ignored and must not replace the launcher.
-          await options.quitAndLaunchUpdater?.(hooks.secondLaunchHook);
-          await pending;
-          return { ok: true, mode: 'launched', installerPath: '/tmp/setup-' + version + '.exe' };
+          // A second call while quitting must return false and must not replace the launcher.
+          hooks.setSecondResult(await options.quitAndLaunchUpdater?.(hooks.secondLaunchHook));
+          const ok = await pending;
+          return { ok, mode: 'launched', installerPath: '/tmp/setup-' + version + '.exe' };
         },
         dispose: async () => { globalThis.__TEST_UPDATER_HOOKS__.record('plugin.dispose'); },
       };
@@ -325,36 +397,50 @@ describe('desktop tpcoworkhub update handoff', () => {
     const pending = Promise.resolve(state.handlers.get(TPCOWORK_HUB_IPC.installUpdate)!(ownedEvent(), '2.0.0'))
     await state.hostStopping.promise
 
-    // While Host is still shutting down, cleanup has started but launch() and app.quit() have not run yet.
+    // While Host is still shutting down, cleanup has started but lock release, launch(), and app.quit() have not run yet.
     expect(state.mainWindow!.hide).toHaveBeenCalledOnce()
+    expect(state.app.releaseSingleInstanceLock).not.toHaveBeenCalled()
     expect(launchHook).not.toHaveBeenCalled()
     expect(state.app.quit).not.toHaveBeenCalled()
     // Closing the main window while quitting for an update must not be vetoed to tray.
     expect(state.mainWindow!.close()).toBe(true)
 
-    // Release Host shutdown and verify strict cleanup -> launch -> app.quit ordering.
+    // Release Host shutdown and confirm app.quit() waits for the async launch() hook.
     state.hostStopGate.resolve(undefined)
+    await launchStarted.promise
+    expect(state.app.releaseSingleInstanceLock).toHaveBeenCalledOnce()
+    expect(state.app.quit).not.toHaveBeenCalled()
+
+    launchGate.resolve(undefined)
     expect(await pending).toEqual({ ok: true, mode: 'launched', installerPath: '/tmp/setup-2.0.0.exe' })
 
+    expect(secondResult).toBe(false)
     expect(launchHook).toHaveBeenCalledOnce()
     expect(secondLaunchHook).not.toHaveBeenCalled()
     expect(state.app.quit).toHaveBeenCalledOnce()
     expect(state.beforeQuitPrevented).toEqual([false])
     expect(state.showMessageBox).not.toHaveBeenCalled()
     expect(state.inspectQuit).not.toHaveBeenCalled()
+    expect(events).not.toContain('plugin.cancel')
 
     const idx = (name: string): number => events.indexOf(name)
-    expect(idx('window.hide')).toBeLessThan(idx('updater.launch'))
+    expect(idx('window.hide')).toBeLessThan(idx('updater.launch.start'))
     expect(idx('plugin.dispose')).toBeLessThan(idx('host.stop.start'))
     expect(idx('host.stop.done')).toBeLessThan(idx('browser.dispose'))
-    expect(idx('browser.dispose')).toBeLessThan(idx('updater.launch'))
-    expect(idx('platform.dispose')).toBeLessThan(idx('updater.launch'))
-    expect(idx('updater.launch')).toBeLessThan(idx('app.quit'))
+    expect(idx('browser.dispose')).toBeLessThan(idx('app.releaseSingleInstanceLock'))
+    expect(idx('platform.dispose')).toBeLessThan(idx('app.releaseSingleInstanceLock'))
+    expect(idx('app.releaseSingleInstanceLock')).toBeLessThan(idx('updater.launch.start'))
+    expect(idx('updater.launch.start')).toBeLessThan(idx('updater.launch.done'))
+    expect(idx('updater.launch.done')).toBeLessThan(idx('app.quit'))
   })
 
-  it('still calls app.quit() even when launch() throws', async () => {
+  it.each([
+    ['sync throw', () => { throw new Error('spawn EACCES') }],
+    ['async rejection', async () => { await Promise.resolve(); throw new Error('async launch failed') }],
+  ])('logs, reports, shows an error box, quits, and rejects when launch() fails (%s)', async (_label, impl) => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
-    const failingLaunch = vi.fn(() => { throw new Error('spawn EACCES') })
+    const failingLaunch = vi.fn(impl)
+    const expectedMessage = _label === 'sync throw' ? 'spawn EACCES' : 'async launch failed'
     vi.stubGlobal('__TEST_FAILING_LAUNCH__', failingLaunch)
 
     await bootAppWithPlugin(`export function createDesktopTpcoworkHub(options) {
@@ -370,11 +456,15 @@ describe('desktop tpcoworkhub update handoff', () => {
     }`)
 
     state.hostStopGate.resolve(undefined)
-    await state.handlers.get(TPCOWORK_HUB_IPC.installUpdate)!(ownedEvent(), '2.0.1')
+    const result = await state.handlers.get(TPCOWORK_HUB_IPC.installUpdate)!(ownedEvent(), '2.0.1')
 
+    expect(result).toEqual({ ok: false, error: expectedMessage })
     expect(failingLaunch).toHaveBeenCalledOnce()
+    expect(state.app.releaseSingleInstanceLock).toHaveBeenCalledOnce()
+    expect(state.writeCrashReport).toHaveBeenCalledOnce()
+    expect(state.showErrorBox).toHaveBeenCalledOnce()
     expect(state.app.quit).toHaveBeenCalledOnce()
     expect(state.beforeQuitPrevented).toEqual([false])
-    expect(errorSpy).toHaveBeenCalledWith('Desktop updater launch failed', expect.objectContaining({ message: 'spawn EACCES' }))
+    expect(errorSpy).toHaveBeenCalledWith('Desktop updater launch failed', expect.objectContaining({ message: expectedMessage }))
   })
 })
