@@ -16,7 +16,11 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { RemoteError, TestRemote, TestSessions } from '@deepseek-ai/dsh-client-test-runtime'
 import type { SessionFixture } from '@deepseek-ai/dsh-client-test-runtime'
 import { IconGoalOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { ClientSessionContext, ConsumeTokenRequest, InputTriggerPick, InputTriggerSource, SubmitAttachment } from '@deepseek-ai/dsh-client-ui-input-trigger/client'
+import { InputTriggerService } from '@deepseek-ai/dsh-client-ui-input-trigger/client'
+import type {
+  ClientSessionContext, ConsumeTokenRequest, InputTriggerCandidate, InputTriggerPick, InputTriggerPresenter,
+  InputTriggerSource, SubmitAttachment, TriggerChar,
+} from '@deepseek-ai/dsh-client-ui-input-trigger/client'
 import type { CommandContribution, CommandDecoration, PopupSelectSpec, SelectOption } from '../src/client/contract.ts'
 import type { CommandDescriptor } from '../src/client/directory.ts'
 import { CommandUiRuntime } from '../src/client/service.ts'
@@ -95,13 +99,38 @@ async function bench(opts: BenchOptions = {}) {
       })
     },
   }
-  ctx.provide('inputTriggers', {
+  const presenters = new Map<string, InputTriggerPresenter[]>()
+  const inputTriggers = {
     registerSource(src: InputTriggerSource) {
       const key = `${src.trigger} ${src.name}`
       registered.set(key, src)
       return () => { registered.delete(key) }
     },
-  })
+    registerPresenter(trigger: TriggerChar, name: string, presenter: InputTriggerPresenter) {
+      const key = `${trigger}${name}`
+      const list = presenters.get(key) ?? []
+      list.push(presenter)
+      presenters.set(key, list)
+      return () => {
+        const at = list.indexOf(presenter)
+        if (at >= 0) list.splice(at, 1)
+        if (list.length === 0) presenters.delete(key)
+      }
+    },
+    present(
+      trigger: TriggerChar,
+      name: string,
+      session: ClientSessionContext,
+      candidates: readonly InputTriggerCandidate[],
+    ) {
+      let rows = candidates
+      for (const presenter of [...(presenters.get(`${trigger}${name}`) ?? [])]) {
+        rows = presenter(session, rows)
+      }
+      return rows
+    },
+  }
+  ctx.provide('inputTriggers', inputTriggers)
   // Deterministic key-echo translator: notice assertions read `key{json}`.
   ctx.provide('locale', {
     bind: (ns: string) => (key: string, params?: Record<string, unknown>) =>
@@ -162,7 +191,7 @@ async function bench(opts: BenchOptions = {}) {
     await source.candidates(session, { query: '', position: 'leading', drilled: false, signal: new AbortController().signal })
   }
   return {
-    ctx, fiber, command, source, mint, warm, listCalls, executeCalls, executions, registered, notices, focuses, remote,
+    ctx, fiber, command, source, inputTriggers, mint, warm, listCalls, executeCalls, executions, registered, notices, focuses, remote,
     removeSessions, removeConversation, sessions,
   }
 }
@@ -517,6 +546,122 @@ describe('candidates', () => {
       executeCalls.length = 0
       expect(await source.matchEnter!(proj('s1'), '/压缩', new AbortController().signal, { attachments: 0 })).toBe('handled')
       await vi.waitFor(() => { expect(executeCalls).toEqual([{ sessionId: sid('s1'), line: '/compact', images: [] }]) })
+    })
+  })
+
+  describe('product presentation', () => {
+    const SHIPPED: CommandDescriptor[] = [
+      { definitionId: CommandDefinitionId('@deepseek-ai/dsh-command-compact'), name: 'compact', description: 'Compact older conversation history' },
+      { definitionId: CommandDefinitionId('@deepseek-ai/dsh-command-feedback'), name: 'feedback', description: 'Record feedback about this session', input: { hint: '<text>' } },
+      { definitionId: CommandDefinitionId('@deepseek-ai/dsh-command-goal'), name: 'goal', description: 'Set or view the goal for a long-running task', input: { hint: '<objective>', attachments: true } },
+      { definitionId: CommandDefinitionId('@deepseek-ai/dsh-plan-mode'), name: 'plan', description: 'Enter or leave plan mode', input: { hint: '[off|message]', attachments: true } },
+    ]
+
+    it('leaves empty-query sections and ranked search rows unchanged when no presenter is registered', async () => {
+      const { source } = await bench({
+        commands: () => Promise.resolve({ commands: SHIPPED }),
+        translate: (_ns, key) => en[key as CommandKey],
+      })
+      const emptyRows = await source.candidates(proj('s1'), req(''))
+      expect(emptyRows.map(row => [row.name, row.section])).toEqual([
+        ['goal', en['section.add']],
+        ['plan', en['section.add']],
+        ['feedback', en['section.add']],
+        ['compact', en['section.commands']],
+      ])
+      expect((await source.candidates(proj('s1'), req('comp'))).map(row => row.name)).toEqual(['compact'])
+      expect((await source.candidates(proj('s1'), req('feed'))).map(row => row.name)).toEqual(['feedback'])
+    })
+
+    it('runs registered /command presenters on both empty-query sections and typed queries without empty sections', async () => {
+      const { source, inputTriggers } = await bench({
+        commands: () => Promise.resolve({ commands: SHIPPED }),
+        translate: (_ns, key) => en[key as CommandKey],
+      })
+      const seenSessions: ClientSessionContext[] = []
+      const dispose = inputTriggers.registerPresenter('/', 'command', (session, rows) => {
+        seenSessions.push(session)
+        // Drop the entire Add section and relabel surviving Commands rows.
+        return rows
+          .filter(row => row.name === 'compact')
+          .map(row => ({ ...row, label: 'Compact Now' }))
+      })
+
+      const emptyRows = await source.candidates(proj('s1'), req(''))
+      expect(emptyRows).toEqual([
+        expect.objectContaining({ name: 'compact', label: 'Compact Now', section: en['section.commands'] }),
+      ])
+      expect([...new Set(emptyRows.map(row => row.section))]).toEqual([en['section.commands']])
+
+      const compRows = await source.candidates(proj('s1'), req('comp'))
+      expect(compRows).toEqual([
+        expect.objectContaining({ name: 'compact', label: 'Compact Now' }),
+      ])
+      expect(compRows[0]?.section).toBeUndefined()
+      expect(await source.candidates(proj('s1'), req('feed'))).toEqual([])
+      expect(seenSessions).toEqual([proj('s1'), proj('s1'), proj('s1')])
+
+      dispose()
+      expect((await source.candidates(proj('s1'), req(''))).map(row => row.name)).toEqual([
+        'goal', 'plan', 'feedback', 'compact',
+      ])
+      expect((await source.candidates(proj('s1'), req('feed'))).map(row => row.name)).toEqual(['feedback'])
+    })
+
+    it('re-polls live InputTriggerService menus when a /command presenter is registered and disposed', async () => {
+      const ctx = new Context()
+      const sessions = new TestSessions(async (action) => { await action() }, ctx)
+      onTestFinished(async () => {
+        await sessions.disposeScopes()
+        await ctx.fiber.dispose()
+      })
+      ctx.provide('sessions', sessions)
+      await sessions.add({ id: 's1' })
+      const binding = sessions.retainFor(ctx, sid('s1')).binding
+      const commandsRemote = {
+        list: () => Promise.resolve({ ok: true as const, value: SHIPPED }),
+        execute: () => Promise.resolve({ ok: true as const, value: undefined }),
+      }
+      Object.assign(new TestRemote(ctx), { commands: commandsRemote })
+      ctx.provide('remote.commands', commandsRemote)
+      ctx.provide('locale', { bind: () => (key: string) => en[key as CommandKey] })
+
+      await ctx.plugin(InputTriggerService).await()
+      await ctx.plugin(CommandUiRuntime).await()
+
+      const controller = ctx.inputTriggers.sessionOf(binding.ctx)
+      controller.track('/', 1, { tier: 'plain' }, 1)
+      await vi.waitFor(() => {
+        expect(controller.menu.getSnapshot().groups[0]?.items.map(row => row.name)).toEqual([
+          'goal', 'plan', 'feedback', 'compact',
+        ])
+      })
+
+      const dispose = ctx.inputTriggers.registerPresenter('/', 'command', (_session, rows) =>
+        rows.filter(row => row.name === 'compact'))
+      await vi.waitFor(() => {
+        const items = controller.menu.getSnapshot().groups[0]?.items ?? []
+        expect(items.map(row => [row.name, row.section])).toEqual([['compact', en['section.commands']]])
+      })
+
+      controller.track('/feed', 5, { tier: 'plain' }, 2)
+      await vi.waitFor(() => {
+        expect(controller.menu.getSnapshot().open).toBe(false)
+        expect(controller.menu.getSnapshot().groups).toEqual([])
+      })
+
+      controller.track('/', 1, { tier: 'plain' }, 3)
+      await vi.waitFor(() => {
+        const items = controller.menu.getSnapshot().groups[0]?.items ?? []
+        expect(items.map(row => [row.name, row.section])).toEqual([['compact', en['section.commands']]])
+      })
+
+      dispose()
+      await vi.waitFor(() => {
+        expect(controller.menu.getSnapshot().groups[0]?.items.map(row => row.name)).toEqual([
+          'goal', 'plan', 'feedback', 'compact',
+        ])
+      })
     })
   })
 })

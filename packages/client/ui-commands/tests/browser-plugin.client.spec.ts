@@ -11,7 +11,7 @@ import { describe, expect, it, onTestFinished } from 'vitest'
 import { TestSessions } from '@deepseek-ai/dsh-client-test-runtime'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { InputTriggerSource } from '@deepseek-ai/dsh-client-ui-input-trigger/client'
+import type { ClientSessionContext, InputTriggerCandidate, InputTriggerSource, TriggerChar } from '@deepseek-ai/dsh-client-ui-input-trigger/client'
 import type { CommandUiContract } from '../src/client/contract.ts'
 import type { PopupSelectInjected } from '../src/client/PopupSelectView.tsx'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
@@ -27,6 +27,12 @@ async function bench() {
       sources.set(`${src.trigger} ${src.name}`, src)
       return () => { sources.delete(`${src.trigger} ${src.name}`) }
     },
+    present: (
+      _trigger: TriggerChar,
+      _source: string,
+      _session: ClientSessionContext,
+      rows: readonly InputTriggerCandidate[],
+    ) => rows,
   })
   const sessions = new TestSessions(async (action) => { await action() }, ctx)
   onTestFinished(async () => {

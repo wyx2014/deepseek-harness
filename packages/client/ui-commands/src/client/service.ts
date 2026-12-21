@@ -25,8 +25,8 @@ import { WeakMapWithValues } from '@deepseek-ai/dsh-util-values'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-locale/client'
 import { rankByName } from '@deepseek-ai/dsh-client-ui-primitives'
 import type {
-  CandidateRequest, ClientSessionContext, CommandClaim, PickOutcome, InputTriggerCandidate, InputTriggerPick,
-  SubmitAttachment, SubmitEnvelope, SubmitOutcome,
+  CandidateRequest, ClientSessionContext, CommandClaim, InputTriggerCandidate, InputTriggerPick,
+  InputTriggerServiceContract, PickOutcome, SubmitAttachment, SubmitEnvelope, SubmitOutcome,
 } from '@deepseek-ai/dsh-client-ui-input-trigger/client'
 import type { CommandContribution, CommandDecoration, CommandUiContract } from './contract.ts'
 import type { CommandDescriptor } from './directory.ts'
@@ -77,6 +77,7 @@ export class CommandUiRuntime extends Service implements CommandUiContract {
   static inject = ['inputTriggers', 'sessions', 'remote', 'remote.commands']
 
   private readonly directory: CommandDirectory
+  private readonly inputTriggers: InputTriggerServiceContract
   private readonly live: LiveState = {
     contributions: new Map(),
     decorations: new Map(),
@@ -112,6 +113,7 @@ export class CommandUiRuntime extends Service implements CommandUiContract {
     })
     const inputTriggers = ctx.get('inputTriggers')
     if (inputTriggers === undefined) throw new Error('ui-commands: slash service unavailable')
+    this.inputTriggers = inputTriggers
     ctx.effect(() => inputTriggers.registerSource({
       trigger: '/',
       name: 'command',
@@ -219,7 +221,8 @@ export class CommandUiRuntime extends Service implements CommandUiContract {
   /**
    * Menu candidates: host catalog + contribution availability, built-in rows
    * localized, then position filtering; sections for an empty query, the
-   * shared name-and-label ranking for a typed one.
+   * shared name-and-label ranking for a typed one, then registered presenters
+   * for `('/', 'command')`.
    */
   private async candidates(session: ClientSessionContext, req: CandidateRequest): Promise<readonly InputTriggerCandidate[]> {
     const list = await this.directory.ensureReady(session.sessionId, req.signal)
@@ -247,7 +250,8 @@ export class CommandUiRuntime extends Service implements CommandUiContract {
     }
     const visible = rows.filter(c => req.position === 'leading' || c.hint === undefined)
     const additions = [...this.live.contributions.values()].filter(row => row.section === 'add').map(row => row.name)
-    return req.query === '' ? sectionRows(visible, this.t, additions) : rankByName(visible, req.query)
+    const candidates = req.query === '' ? sectionRows(visible, this.t, additions) : rankByName(visible, req.query)
+    return this.inputTriggers.present('/', 'command', session, candidates)
   }
 
   /** Decision table, menu column: contribution/decorated-host → popup or action; host input → claim; host bare → detached execute. */
