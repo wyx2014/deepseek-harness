@@ -159,7 +159,10 @@ function mount({
     act(() => { sessions.byId[activeId] = { ...session, blank: next } })
     view.rerender(<SettingsRoot {...props} />)
   }
-  return { view, renderSlot, bump, listeners, reconnect, setConnectionState, setDesktopUpdate, setShortcuts, setOnboardingActive }
+  return {
+    view, renderSlot, bump, listeners, reconnect, setConnectionState, setDesktopUpdate,
+    setShortcuts, setOnboardingActive, openSection: shell.actions.openSection,
+  }
 }
 
 function openPanel() {
@@ -399,6 +402,39 @@ describe('SettingsPanel navigation', () => {
     expect(screen.getByRole('button', { name: 'Models' }).getAttribute('aria-current')).toBe('true')
     expect(screen.getByTestId('section-models')).toBeTruthy()
     expect(screen.queryByTestId('section-general')).toBeNull()
+  })
+
+  it('resets the options scroll container when switching sections and keeps it when re-clicking the active nav row', () => {
+    const { bump, openSection } = mount()
+    openPanel()
+    const optionsOf = (id: string) => screen.getByTestId(`section-${id}`).parentElement!
+
+    const generalOptions = optionsOf('general')
+    generalOptions.scrollTop = 300
+
+    fireEvent.click(screen.getByRole('button', { name: 'General' }))
+    expect(optionsOf('general')).toBe(generalOptions)
+    expect(generalOptions.scrollTop).toBe(300)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Models' }))
+    const modelsOptions = optionsOf('models')
+    expect(modelsOptions).not.toBe(generalOptions)
+    expect(modelsOptions.scrollTop).toBe(0)
+
+    modelsOptions.scrollTop = 240
+    act(() => { openSection('agent-presets') })
+    const presetsOptions = optionsOf('agent-presets')
+    expect(presetsOptions).not.toBe(modelsOptions)
+    expect(presetsOptions.scrollTop).toBe(0)
+
+    presetsOptions.scrollTop = 180
+    bump([
+      { id: 'general', order: 0, label: 'General' },
+      { id: 'models', order: 10, label: 'Models' },
+    ])
+    const fallbackOptions = optionsOf('general')
+    expect(fallbackOptions).not.toBe(presetsOptions)
+    expect(fallbackOptions.scrollTop).toBe(0)
   })
 
   it('mounts onboarding steps in order and transfers ownership only on completion', () => {
