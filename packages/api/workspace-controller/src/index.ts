@@ -4,11 +4,19 @@ import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type {} from '@deepseek-ai/dsh-api-remote-access'
+import type {} from '@deepseek-ai/dsh-cmdline'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { WorkspaceCommands } from './commands.ts'
 import { DirectoryPickerController } from './directory-picker.ts'
 import { WorkspaceFeed, workspaceView } from './feed.ts'
-import { defaultWorkspaceDirectory, validateDocumentsDirectory } from './default-directory.ts'
+import {
+  DEFAULT_APPLICATION_DIRECTORY,
+  defaultWorkspaceDirectory,
+  resolveLegacyApplicationDirectories,
+  validateDirectorySegment,
+  validateDocumentsDirectory,
+} from './default-directory.ts'
+import { DEFAULT_WORKSPACE_DIRECTORY, LEGACY_DEFAULT_WORKSPACE_TITLE } from './default-workspace.ts'
 import type {
   WorkspaceArchiveSessionRequest,
   WorkspaceArchiveValue,
@@ -39,10 +47,18 @@ export interface Config {
   documentsDirectory?: string
   /** Maximum duration of the operating system's Documents lookup. */
   documentsLookupTimeoutMs?: number
+  /** Single directory segment under Documents that holds the default Workspace. */
+  applicationDirectory?: string
+  /** Previous application directory segments whose legacy default Workspaces migrate automatically. */
+  legacyApplicationDirectories?: string[]
 }
 
 /** Directory policy after schema defaults have been applied. */
-type ResolvedConfig = Config & { documentsLookupTimeoutMs: number }
+type ResolvedConfig = Config & {
+  documentsLookupTimeoutMs: number
+  applicationDirectory: string
+  legacyApplicationDirectories: string[]
+}
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -58,11 +74,15 @@ export class WorkspaceController extends TypertRemoteService {
   static Config: z<Config, ResolvedConfig> = z.object({
     documentsDirectory: z.string(),
     documentsLookupTimeoutMs: z.natural().min(1).default(10_000),
+    applicationDirectory: z.string().default(DEFAULT_APPLICATION_DIRECTORY),
+    legacyApplicationDirectories: z.array(z.string()).default([]),
   })
 
   private readonly config: ResolvedConfig
   private readonly commands: WorkspaceCommands
   private readonly feed: WorkspaceFeed
+  private readonly lifetime = new AbortController()
+  private legacyMigration?: Promise<void>
 
   /**
    * @param ctx - Host context containing the Workspace registry.
@@ -71,10 +91,23 @@ export class WorkspaceController extends TypertRemoteService {
   constructor(ctx: Context, config: Config = {}) {
     super(ctx, 'workspaceController', { namespace: 'workspace' })
     ctx.typert.resources.register('workspace', { field: 'workspaceId' })
-    this.config = WorkspaceController.Config(config)
-    if (this.config.documentsDirectory !== undefined) validateDocumentsDirectory(this.config.documentsDirectory)
+    const raw = WorkspaceController.Config(config)
+    if (raw.documentsDirectory !== undefined) validateDocumentsDirectory(raw.documentsDirectory)
+    const applicationDirectory = validateDirectorySegment(raw.applicationDirectory, 'applicationDirectory')
+    const legacyApplicationDirectories = resolveLegacyApplicationDirectories(
+      applicationDirectory,
+      raw.legacyApplicationDirectories,
+    )
+    this.config = { ...raw, applicationDirectory, legacyApplicationDirectories }
     this.commands = new WorkspaceCommands(ctx)
     this.feed = new WorkspaceFeed(ctx)
+    ctx.effect(() => () => { this.lifetime.abort() }, 'workspace-controller.lifetime')
+    // Run legacy default Workspace reconciliation after launcher startup commits
+    // `appReady` so startup plugins have registered retention guards first.
+    const ready = ctx.get('appReady')
+    if (ready !== undefined && this.config.legacyApplicationDirectories.length > 0) {
+      ctx.effect(() => ready.onReady(() => { void this.ensureLegacyMigration() }), 'workspace-controller.legacyMigration')
+    }
     // This package is the Loader entry for both Remote owners it hosts: the
     // directory-picking seam is abstract and never an entry itself. The child
     // stays pending until a picking backend is composed, so a host without one
@@ -102,10 +135,13 @@ export class WorkspaceController extends TypertRemoteService {
    */
   @Remote('initializeDefault')
   async initializeDefault(signal: AbortSignal): Promise<WorkspaceValue | undefined> {
+    await this.awaitLegacyMigration(signal)
     const workspace = await this.ctx.workspaceRegistry.initializeDefault(async () => {
       const timeout = AbortSignal.timeout(this.config.documentsLookupTimeoutMs)
       return await defaultWorkspaceDirectory(
-        this.config.documentsDirectory, AbortSignal.any([signal, timeout]),
+        this.config.documentsDirectory,
+        AbortSignal.any([signal, timeout]),
+        { applicationDirectory: this.config.applicationDirectory },
       )
     })
     return workspace === undefined ? undefined : { workspace: workspaceView(workspace) }
@@ -204,6 +240,7 @@ export class WorkspaceController extends TypertRemoteService {
    */
   @Remote({ mode: 'stream' })
   async *follow(signal: AbortSignal): AsyncIterable<WorkspaceFollowFrame> {
+    await this.awaitLegacyMigration(signal)
     const access = this.ctx.remoteAccess
     const visible = (workspaceId: WorkspaceId): boolean => access.allows({ kind: 'workspace', id: workspaceId })
     const sessions = (sessionIds: readonly SessionId[]): SessionId[] =>
@@ -215,10 +252,21 @@ export class WorkspaceController extends TypertRemoteService {
       const items = value.items.filter(item => visible(item.workspaceId))
       delivered.clear()
       for (const item of items) delivered.add(item.workspaceId)
+      const defaultWorkspaceId = value.defaultWorkspaceId !== undefined && visible(value.defaultWorkspaceId)
+        ? value.defaultWorkspaceId
+        : undefined
+      const previousDefaultWorkspaceId =
+        defaultWorkspaceId !== undefined
+        && value.previousDefaultWorkspaceId !== undefined
+        && visible(value.previousDefaultWorkspaceId)
+          ? value.previousDefaultWorkspaceId
+          : undefined
       return {
         items: items.map(item => ({ ...item, sessionIds: sessions(item.sessionIds) })),
         archivedSessionIds: sessions(value.archivedSessionIds),
         pinnedSessionIds: sessions(value.pinnedSessionIds),
+        ...(defaultWorkspaceId === undefined ? {} : { defaultWorkspaceId }),
+        ...(previousDefaultWorkspaceId === undefined ? {} : { previousDefaultWorkspaceId }),
       }
     }
     for await (const frame of this.feed.follow(signal)) {
@@ -256,6 +304,50 @@ export class WorkspaceController extends TypertRemoteService {
         default:
           assertNever(frame)
       }
+    }
+  }
+
+  private ensureLegacyMigration(): Promise<void> {
+    if (this.legacyMigration === undefined) {
+      this.legacyMigration = this.runLegacyMigration()
+    }
+    return this.legacyMigration
+  }
+
+  private async runLegacyMigration(): Promise<void> {
+    try {
+      await this.ctx.workspaceRegistry.reconcileLegacyDefault({
+        legacyApplicationDirectories: this.config.legacyApplicationDirectories,
+        defaultDirectoryName: DEFAULT_WORKSPACE_DIRECTORY,
+        legacyTitle: LEGACY_DEFAULT_WORKSPACE_TITLE,
+        resolveTarget: async () => {
+          const timeout = AbortSignal.timeout(this.config.documentsLookupTimeoutMs)
+          return await defaultWorkspaceDirectory(
+            this.config.documentsDirectory,
+            AbortSignal.any([this.lifetime.signal, timeout]),
+            { applicationDirectory: this.config.applicationDirectory },
+          )
+        },
+      })
+    } catch (error: unknown) {
+      if (!this.lifetime.signal.aborted) {
+        this.ctx.logger.warn(`workspace-controller: legacy default Workspace migration failed: ${String(error)}`)
+      }
+    }
+  }
+
+  private async awaitLegacyMigration(signal: AbortSignal): Promise<void> {
+    if (this.config.legacyApplicationDirectories.length === 0 || signal.aborted) return
+    const pending = this.ensureLegacyMigration()
+    const wait = Promise.withResolvers<void>()
+    const finish = (): void => { wait.resolve() }
+    signal.addEventListener('abort', finish, { once: true })
+    const timer = setTimeout(finish, this.config.documentsLookupTimeoutMs)
+    try {
+      await Promise.race([pending, wait.promise])
+    } finally {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', finish)
     }
   }
 }

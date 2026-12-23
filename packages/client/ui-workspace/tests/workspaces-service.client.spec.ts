@@ -91,11 +91,13 @@ function workspaceState(
   items: WorkspaceSnapshot['items'] = [],
   archivedSessionIds: readonly SessionId[] = [],
   phase: WorkspaceSnapshot['phase'] = 'ready',
+  defaults: Pick<WorkspaceSnapshot, 'defaultWorkspaceId' | 'previousDefaultWorkspaceId'> = {},
 ): WorkspaceSnapshot {
   return {
     items,
     archivedSessionIds,
     pinnedSessionIds: [],
+    ...defaults,
     phase,
     state: phase === 'ready' ? 'idle' : 'loading',
     error: null,
@@ -1847,6 +1849,183 @@ describe('UiWorkspaceService', () => {
     })
     await expect(b.uiWorkspace.createDirectory('/home/u', 'new')).rejects.toMatchObject({
       rpcError: { code: 'directory-picker/exists' },
+    })
+  })
+
+  describe('migrated default Workspace one-shot selection', () => {
+    it('switches once to the new default Workspace and collapses the archived legacy group when last session was in the legacy default', async () => {
+      const backing = persistSelection({ sessionId: sid('legacy-chat') })
+      const b = bench({
+        workspaces: workspaceState(
+          [workspace('new-default'), workspace('old-default', [sid('legacy-chat')])],
+          [],
+          'ready',
+          { defaultWorkspaceId: wid('new-default'), previousDefaultWorkspaceId: wid('old-default') },
+        ),
+        sessions: sessionState([summary('legacy-chat', { cwd: '/w/old-default', updatedAt: 100 })]),
+      })
+
+      await vi.waitFor(() => {
+        expect(b.sessions.retain).toHaveBeenCalledExactlyOnceWith(sid('created-new-default'), { source: 'mainView' })
+      })
+      expect(b.sessions.create).toHaveBeenCalledExactlyOnceWith({ workspaceId: wid('new-default') })
+      expect(backing.get('dsh.workspace.defaultAck')).toBe('new-default')
+      expect(b.view.getSnapshot().groupExpansion[wid('old-default')]).toBe(false)
+    })
+
+    it('switches when last session matches the legacy default cwd or when saved selection is empty/missing', async () => {
+      // Unattached session whose cwd matches previousDefaultWorkspaceId
+      const byCwdBacking = persistSelection({ sessionId: sid('loose-legacy') })
+      const byCwd = bench({
+        workspaces: workspaceState(
+          [workspace('new-default'), workspace('old-default')],
+          [],
+          'ready',
+          { defaultWorkspaceId: wid('new-default'), previousDefaultWorkspaceId: wid('old-default') },
+        ),
+        sessions: sessionState([summary('loose-legacy', { cwd: '/w/old-default', updatedAt: 100 })]),
+      })
+      await vi.waitFor(() => {
+        expect(byCwd.sessions.retain).toHaveBeenCalledExactlyOnceWith(sid('created-new-default'), { source: 'mainView' })
+      })
+      expect(byCwdBacking.get('dsh.workspace.defaultAck')).toBe('new-default')
+
+      // 2a: previousDefaultWorkspaceId was removed and saved session no longer exists
+      const replacedBacking = persistSelection({ sessionId: sid('deleted-session') })
+      const replaced = bench({
+        workspaces: workspaceState(
+          [workspace('new-default'), workspace('custom', [sid('custom-chat')])],
+          [],
+          'ready',
+          { defaultWorkspaceId: wid('new-default'), previousDefaultWorkspaceId: wid('old-default') },
+        ),
+        sessions: sessionState([summary('custom-chat', { cwd: '/w/custom', updatedAt: 200 })]),
+      })
+      await vi.waitFor(() => {
+        expect(replaced.sessions.retain).toHaveBeenCalledExactlyOnceWith(sid('created-new-default'), { source: 'mainView' })
+      })
+      expect(replacedBacking.get('dsh.workspace.defaultAck')).toBe('new-default')
+      expect(replaced.view.getSnapshot().groupExpansion[wid('old-default')]).toBeUndefined()
+    })
+
+    it('does not disturb a user whose last session was in another custom Workspace or subagent', async () => {
+      const backing = persistSelection({ sessionId: sid('biz-chat') })
+      const b = bench({
+        workspaces: workspaceState(
+          [workspace('new-default'), workspace('old-default', [sid('legacy-chat')]), workspace('biz', [sid('biz-chat')])],
+          [],
+          'ready',
+          { defaultWorkspaceId: wid('new-default'), previousDefaultWorkspaceId: wid('old-default') },
+        ),
+        sessions: sessionState([
+          summary('legacy-chat', { cwd: '/w/old-default', updatedAt: 100 }),
+          summary('biz-chat', { cwd: '/w/biz', updatedAt: 200 }),
+        ]),
+      })
+
+      await vi.waitFor(() => {
+        expect(b.sessions.retain).toHaveBeenCalledExactlyOnceWith(sid('biz-chat'), { source: 'mainView' })
+      })
+      expect(b.sessions.create).not.toHaveBeenCalled()
+      expect(backing.get('dsh.workspace.defaultAck')).toBe('new-default')
+      expect(b.view.getSnapshot().groupExpansion[wid('old-default')]).toBe(false)
+
+      // Subagent selection is also preserved undisturbed.
+      const subagentAddress: SubagentAddress = {
+        parentSessionId: sid('biz-chat'),
+        childSessionId: sid('child-1'),
+        mode: 'continuable',
+      }
+      persistSelection({ sessionId: sid('child-1'), subagentAddress })
+      const sub = bench({
+        workspaces: workspaceState(
+          [workspace('new-default'), workspace('old-default')],
+          [],
+          'ready',
+          { defaultWorkspaceId: wid('new-default'), previousDefaultWorkspaceId: wid('old-default') },
+        ),
+        sessions: sessionState([]),
+      })
+      await vi.waitFor(() => {
+        expect(sub.sessions.retain).toHaveBeenCalledExactlyOnceWith(subagentAddress, { source: 'mainView' })
+      })
+      expect(sub.sessions.create).not.toHaveBeenCalled()
+    })
+
+    it('remembers returning to the legacy default Workspace after acknowledgement has been recorded', async () => {
+      const backing = persistSelection({ sessionId: sid('legacy-chat') })
+      backing.set('dsh.workspace.defaultAck', 'new-default')
+      const b = bench({
+        workspaces: workspaceState(
+          [workspace('new-default'), workspace('old-default', [sid('legacy-chat')])],
+          [],
+          'ready',
+          { defaultWorkspaceId: wid('new-default'), previousDefaultWorkspaceId: wid('old-default') },
+        ),
+        sessions: sessionState([summary('legacy-chat', { cwd: '/w/old-default', updatedAt: 100 })]),
+      })
+
+      await vi.waitFor(() => {
+        expect(b.sessions.retain).toHaveBeenCalledExactlyOnceWith(sid('legacy-chat'), { source: 'mainView' })
+      })
+      expect(b.sessions.create).not.toHaveBeenCalled()
+    })
+
+    it('yields when user navigation supersedes migrated-default connection and survives storage errors', async () => {
+      // 1. User switches panel while connectWorkspace(new-default) is pending
+      persistSelection({ sessionId: sid('legacy-chat') })
+      const pending = Promise.withResolvers<SessionId>()
+      const superseded = bench({
+        workspaces: workspaceState(
+          [workspace('new-default'), workspace('old-default', [sid('legacy-chat')])],
+          [],
+          'ready',
+          { defaultWorkspaceId: wid('new-default'), previousDefaultWorkspaceId: wid('old-default') },
+        ),
+        sessions: sessionState([summary('legacy-chat', { cwd: '/w/old-default' })]),
+        configureSessions: (sessions) => { sessions.create.mockReturnValueOnce(pending.promise) },
+      })
+      await vi.waitFor(() => { expect(superseded.sessions.create).toHaveBeenCalledOnce() })
+      superseded.layout.selectPanel('other-panel' as MainPanelId)
+      pending.resolve(sid('late-new-default'))
+      await setImmediate()
+      expect(superseded.sessions.retain).not.toHaveBeenCalled()
+
+      // 2. Absent localStorage (non-browser run) switches without throwing
+      vi.stubGlobal('localStorage', undefined)
+      const noStorage = bench({
+        workspaces: workspaceState(
+          [workspace('new-default'), workspace('old-default')],
+          [],
+          'ready',
+          { defaultWorkspaceId: wid('new-default'), previousDefaultWorkspaceId: wid('old-default') },
+        ),
+        sessions: sessionState([]),
+      })
+      await vi.waitFor(() => {
+        expect(noStorage.sessions.retain).toHaveBeenCalledExactlyOnceWith(sid('created-new-default'), { source: 'mainView' })
+      })
+
+      // 3. Throwing localStorage behaves as unacknowledged without breaking switch
+      vi.stubGlobal('localStorage', {
+        getItem: () => { throw new Error('storage blocked') },
+        setItem: () => { throw new Error('quota exceeded') },
+        removeItem: () => { throw new Error('storage blocked') },
+      })
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+      const blocked = bench({
+        workspaces: workspaceState(
+          [workspace('new-default'), workspace('old-default')],
+          [],
+          'ready',
+          { defaultWorkspaceId: wid('new-default'), previousDefaultWorkspaceId: wid('old-default') },
+        ),
+        sessions: sessionState([]),
+      })
+      await vi.waitFor(() => {
+        expect(blocked.sessions.retain).toHaveBeenCalledExactlyOnceWith(sid('created-new-default'), { source: 'mainView' })
+      })
+      errorSpy.mockRestore()
     })
   })
 })

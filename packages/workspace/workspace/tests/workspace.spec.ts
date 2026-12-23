@@ -1537,6 +1537,430 @@ describe('first-use Workspace preparation', () => {
   })
 })
 
+describe('legacy default Workspace migration', () => {
+  const contexts: Context[] = []
+  let seq = 0
+
+  afterEach(async () => {
+    for (const ctx of contexts.splice(0)) await ctx.fiber.dispose()
+  })
+
+  async function legacySetup(options: HarnessOptions & {
+    legacyAppDir?: string
+    targetAppDir?: string
+    leafDir?: string
+  } = {}) {
+    const docsRoot = await makeDir(`legacy-docs-${++seq}`)
+    const legacyAppDir = options.legacyAppDir ?? 'deepseek-harness'
+    const targetAppDir = options.targetAppDir ?? 'tpcowork'
+    const leafDir = options.leafDir ?? 'default-workspace'
+    const legacyPath = join(docsRoot, legacyAppDir, leafDir)
+    const targetPath = join(docsRoot, targetAppDir, leafDir)
+    const h = await harness({ liveSessions: [], ...options })
+    contexts.push(h.ctx)
+    const legacyWorkspace = (await h.registry.initializeDefault(async () => legacyPath))!
+    const resolveTarget = vi.fn(async () => targetPath)
+    return { ...h, docsRoot, legacyPath, targetPath, legacyWorkspace, resolveTarget }
+  }
+
+  it('returns undefined immediately on the zero-I/O fast path when ineligible', async () => {
+    // 1. Uninitialized registry
+    const fresh = await harness({ liveSessions: [] })
+    contexts.push(fresh.ctx)
+    const resolveTarget = vi.fn(async () => { throw new Error('must not resolve') })
+    expect(fresh.registry.defaultWorkspaceId).toBeUndefined()
+    expect(fresh.registry.getDefaultWorkspaceMigration()).toBeUndefined()
+    await expect(fresh.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget,
+    })).resolves.toBeUndefined()
+    expect(resolveTarget).not.toHaveBeenCalled()
+
+    // 2. Empty legacyApplicationDirectories
+    const h = await legacySetup()
+    await expect(h.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: [],
+      resolveTarget: h.resolveTarget,
+    })).resolves.toBeUndefined()
+    expect(h.resolveTarget).not.toHaveBeenCalled()
+
+    // 3. Non-matching parent or leaf directory
+    await expect(h.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['other-app'],
+      resolveTarget: h.resolveTarget,
+    })).resolves.toBeUndefined()
+    await expect(h.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      defaultDirectoryName: 'different-leaf',
+      resolveTarget: h.resolveTarget,
+    })).resolves.toBeUndefined()
+    expect(h.resolveTarget).not.toHaveBeenCalled()
+
+    // 4. Root-level path without parent application segment
+    const rootPool = storedPool(
+      [['root-ws', record('/default-workspace', [])]],
+      { initialized: true, defaultWorkspaceId: WorkspaceId('root-ws'), workspaceIds: [WorkspaceId('root-ws')] },
+    )
+    const rootHarness = await harness({ pool: rootPool })
+    contexts.push(rootHarness.ctx)
+    await expect(rootHarness.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget,
+    })).resolves.toBeUndefined()
+    expect(resolveTarget).not.toHaveBeenCalled()
+
+    // 5. Deleted default Workspace
+    await h.registry.delete(h.legacyWorkspace.id)
+    await expect(h.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget: h.resolveTarget,
+    })).resolves.toBeUndefined()
+    expect(h.resolveTarget).not.toHaveBeenCalled()
+  })
+
+  it('replaces an empty legacy default Workspace (2a), cleans up empty directories, and emits migrated event', async () => {
+    const h = await legacySetup()
+    const migrated: unknown[] = []
+    h.ctx.on('workspace/default-migrated', (record) => { migrated.push(record) })
+    const unregFalse = h.registry.registerLegacyDefaultRetentionGuard(() => false)
+    const unregAsyncFalse = h.registry.registerLegacyDefaultRetentionGuard(async () => false)
+
+    const result = await h.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget: h.resolveTarget,
+    })
+    unregFalse()
+    unregAsyncFalse()
+
+    expect(result).toMatchObject({
+      fromWorkspaceId: h.legacyWorkspace.id,
+      fromPath: h.legacyWorkspace.path,
+      toPath: await realpath(h.targetPath),
+      mode: 'replaced',
+    })
+    expect(h.registry.defaultWorkspaceId).toBe(result!.toWorkspaceId)
+    expect(h.registry.getDefaultWorkspaceMigration()).toEqual(result)
+    expect(migrated).toEqual([result])
+    expect(h.registry.list().map(ws => ({ id: ws.id, path: ws.path, title: ws.title }))).toEqual([
+      { id: result!.toWorkspaceId, path: result!.toPath, title: 'default-workspace' },
+    ])
+    expect(h.registry.get(h.legacyWorkspace.id)).toBeUndefined()
+    await expect(realpath(h.legacyPath)).rejects.toMatchObject({ code: 'ENOENT' })
+    await expect(realpath(join(h.docsRoot, 'deepseek-harness'))).rejects.toMatchObject({ code: 'ENOENT' })
+
+    // Second call is a 0ms fast-path no-op without invoking resolveTarget.
+    h.resolveTarget.mockClear()
+    await expect(h.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget: h.resolveTarget,
+    })).resolves.toBeUndefined()
+    expect(h.resolveTarget).not.toHaveBeenCalled()
+
+    // Persists across restart.
+    await h.ctx.fiber.dispose()
+    const restarted = await harness({ pool: h.pool })
+    contexts.push(restarted.ctx)
+    expect(restarted.registry.defaultWorkspaceId).toBe(result!.toWorkspaceId)
+    expect(restarted.registry.getDefaultWorkspaceMigration()).toEqual(result)
+  })
+
+  it('ignores OS metadata files in 2a while preserving sibling files in the legacy parent directory', async () => {
+    const h = await legacySetup()
+    await writeFile(join(h.legacyPath, '.DS_Store'), 'meta')
+    await writeFile(join(h.legacyPath, 'desktop.ini'), 'meta')
+    await writeFile(join(h.legacyPath, 'Thumbs.db'), 'meta')
+    const sibling = join(h.docsRoot, 'deepseek-harness', 'keep.txt')
+    await writeFile(sibling, 'sibling')
+
+    const result = await h.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget: h.resolveTarget,
+    })
+
+    expect(result?.mode).toBe('replaced')
+    await expect(realpath(h.legacyPath)).rejects.toMatchObject({ code: 'ENOENT' })
+    await expect(realpath(sibling)).resolves.toBe(await realpath(sibling))
+  })
+
+  it('replaces in 2a when the legacy directory is already missing on disk and tolerates cleanup races', async () => {
+    const missing = await legacySetup()
+    await rm(missing.legacyPath, { recursive: true })
+    const replaced = await missing.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget: missing.resolveTarget,
+    })
+    expect(replaced?.mode).toBe('replaced')
+    await expect(realpath(join(missing.docsRoot, 'deepseek-harness'))).rejects.toMatchObject({ code: 'ENOENT' })
+
+    // If a file appears in the legacy directory right before cleanup, log a warning without failing migration.
+    const raced = await legacySetup()
+    const warn = vi.spyOn(raced.ctx.logger, 'warn').mockImplementation(() => {})
+    const { writeFileSync } = await import('node:fs')
+    raced.ctx.on('domain/changed', (change) => {
+      if (change.domain === 'workspace' && change.table === 'workspaces' && change.operation === 'deleted') {
+        writeFileSync(join(raced.legacyPath, 'raced-sync.txt'), 'late')
+      }
+    })
+    const racedResult = await raced.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget: raced.resolveTarget,
+    })
+    expect(racedResult?.mode).toBe('replaced')
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('could not remove empty legacy default directory'))
+  })
+
+  it('reuses a pre-existing target Workspace, moves it to index 0, and preserves its title', async () => {
+    const h = await legacySetup()
+    await mkdir(h.targetPath, { recursive: true })
+    const preExistingTarget = await h.registry.create(h.targetPath, 'My Target')
+    const anotherDir = await makeDir('other-project')
+    const another = await h.registry.create(anotherDir, 'Other')
+    expect(h.registry.list().map(ws => ws.id)).toEqual([another.id, preExistingTarget.id, h.legacyWorkspace.id])
+
+    const result = await h.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget: h.resolveTarget,
+    })
+
+    expect(result).toMatchObject({
+      fromWorkspaceId: h.legacyWorkspace.id,
+      toWorkspaceId: preExistingTarget.id,
+      mode: 'replaced',
+    })
+    expect(h.registry.list().map(ws => ({ id: ws.id, title: ws.title }))).toEqual([
+      { id: preExistingTarget.id, title: 'My Target' },
+      { id: another.id, title: 'Other' },
+    ])
+  })
+
+  it('archives (2b) when the legacy default Workspace has attached sessions, renames to legacy-default-workspace, and keeps sessions intact', async () => {
+    const h = await legacySetup()
+    const attached = header('attached-1', h.legacyWorkspace.path, 100)
+    h.setSessions([attached])
+    await h.legacyWorkspace.attachSession(attached.id)
+    const migrated: unknown[] = []
+    h.ctx.on('workspace/default-migrated', (record) => { migrated.push(record) })
+
+    const result = await h.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget: h.resolveTarget,
+    })
+
+    expect(result).toMatchObject({
+      fromWorkspaceId: h.legacyWorkspace.id,
+      fromPath: h.legacyWorkspace.path,
+      toPath: await realpath(h.targetPath),
+      mode: 'archived',
+    })
+    expect(migrated).toEqual([result])
+    expect(h.registry.list().map(ws => ({ id: ws.id, title: ws.title, sessions: ws.sessionIds }))).toEqual([
+      { id: result!.toWorkspaceId, title: 'default-workspace', sessions: [] },
+      { id: h.legacyWorkspace.id, title: 'legacy-default-workspace', sessions: [attached.id] },
+    ])
+    expect(h.registry.defaultWorkspaceId).toBe(result!.toWorkspaceId)
+  })
+
+  it('downgrades 2a to 2b for persisted/subagent/symlink/live sessions, unreadable headers, user files, subdirs, unreadable dirs, and retention guards', async () => {
+    // (a) Persisted unattached/archived/subagent session matching path directly
+    const withPersisted = await legacySetup()
+    withPersisted.setSessions([
+      header('no-cwd'),
+      header('root-cwd', '/'),
+      header('missing-other', join(withPersisted.docsRoot, 'absent-dir')),
+      header('subagent-or-archived', withPersisted.legacyWorkspace.path),
+    ])
+    expect((await withPersisted.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget: withPersisted.resolveTarget,
+    }))?.mode).toBe('archived')
+
+    // (b) Persisted session whose cwd is a symlink to legacy path
+    const withSymlink = await legacySetup()
+    const alias = join(withSymlink.docsRoot, 'legacy-link')
+    await symlink(withSymlink.legacyPath, alias)
+    withSymlink.setSessions([header('symlink-session', alias)])
+    expect((await withSymlink.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget: withSymlink.resolveTarget,
+    }))?.mode).toBe('archived')
+
+    // (c) Live session matching path (not yet in persistence list)
+    const withLive = await legacySetup()
+    const live = header('live-only', withLive.legacyWorkspace.path)
+    vi.spyOn(withLive.ctx.sessions, 'list').mockReturnValueOnce([{ header: live }] as never)
+    expect((await withLive.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget: withLive.resolveTarget,
+    }))?.mode).toBe('archived')
+
+    // (d) No live sessions service provided: succeeds when persistence is empty and fails safe to 2b on persistence error
+    const noLivePool = await legacySetup()
+    await noLivePool.ctx.fiber.dispose()
+    const restartedNoLive = await harness({ pool: noLivePool.pool })
+    contexts.push(restartedNoLive.ctx)
+    expect((await restartedNoLive.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget: noLivePool.resolveTarget,
+    }))?.mode).toBe('replaced')
+
+    const withoutLive = await legacySetup({ sessionStore: true })
+    const listWarn = vi.spyOn(withoutLive.ctx.logger, 'warn').mockImplementation(() => {})
+    withoutLive.list.mockRejectedValueOnce(new Error('disk offline'))
+    expect((await withoutLive.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget: withoutLive.resolveTarget,
+    }))?.mode).toBe('archived')
+    expect(listWarn).toHaveBeenCalledWith(expect.stringContaining('could not read session headers'))
+
+    // (e) User file inside legacy directory
+    const withFile = await legacySetup()
+    await writeFile(join(withFile.legacyPath, 'notes.md'), 'important')
+    expect((await withFile.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget: withFile.resolveTarget,
+    }))?.mode).toBe('archived')
+
+    // (f) Subdirectory literally named .DS_Store is NOT ignored metadata
+    const withMetaDir = await legacySetup()
+    await mkdir(join(withMetaDir.legacyPath, '.DS_Store'))
+    expect((await withMetaDir.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget: withMetaDir.resolveTarget,
+    }))?.mode).toBe('archived')
+
+    // (g) Legacy directory replaced by a regular file (ENOTDIR) fails safe to 2b
+    const withNotDir = await legacySetup()
+    await rm(withNotDir.legacyPath, { recursive: true })
+    await writeFile(withNotDir.legacyPath, 'now-a-file')
+    const dirWarn = vi.spyOn(withNotDir.ctx.logger, 'warn').mockImplementation(() => {})
+    expect((await withNotDir.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget: withNotDir.resolveTarget,
+    }))?.mode).toBe('archived')
+    expect(dirWarn).toHaveBeenCalledWith(expect.stringContaining('could not inspect legacy default directory'))
+
+    // (h) Retention guard returning true forces 2b, and unregistering allows 2a
+    const withGuard = await legacySetup()
+    const guardSpy = vi.fn((ws: WorkspaceRecord) => ws.path === withGuard.legacyWorkspace.path)
+    withGuard.registry.registerLegacyDefaultRetentionGuard(guardSpy)
+    expect((await withGuard.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget: withGuard.resolveTarget,
+    }))?.mode).toBe('archived')
+    expect(guardSpy).toHaveBeenCalledOnce()
+
+    const withUnregisteredGuard = await legacySetup()
+    const disposeGuard = withUnregisteredGuard.registry.registerLegacyDefaultRetentionGuard(() => true)
+    disposeGuard()
+    expect((await withUnregisteredGuard.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget: withUnregisteredGuard.resolveTarget,
+    }))?.mode).toBe('replaced')
+
+    // (i) Retention guard throwing fails safe to 2b
+    const withThrowingGuard = await legacySetup()
+    const guardWarn = vi.spyOn(withThrowingGuard.ctx.logger, 'warn').mockImplementation(() => {})
+    withThrowingGuard.registry.registerLegacyDefaultRetentionGuard(() => { throw new Error('guard boom') })
+    expect((await withThrowingGuard.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget: withThrowingGuard.resolveTarget,
+    }))?.mode).toBe('archived')
+    expect(guardWarn).toHaveBeenCalledWith(expect.stringContaining('retention guard failed'))
+  })
+
+  it('disambiguates legacy title collisions and preserves a user-renamed legacy default Workspace', async () => {
+    const collided = await legacySetup()
+    await writeFile(join(collided.legacyPath, 'keep.txt'), 'data')
+    const conflictA = await makeDir('conflict-a')
+    const conflictB = await makeDir('conflict-b')
+    await collided.registry.create(conflictA, 'legacy-default-workspace')
+    await collided.registry.create(conflictB, 'legacy-default-workspace (1)')
+
+    const result = await collided.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget: collided.resolveTarget,
+    })
+    expect(result?.mode).toBe('archived')
+    expect(collided.registry.get(collided.legacyWorkspace.id)?.title).toBe('legacy-default-workspace (2)')
+
+    // User custom title is preserved verbatim.
+    const renamed = await legacySetup()
+    await writeFile(join(renamed.legacyPath, 'keep.txt'), 'data')
+    await renamed.legacyWorkspace.setTitle('My Custom Default')
+    const renamedResult = await renamed.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget: renamed.resolveTarget,
+    })
+    expect(renamedResult?.mode).toBe('archived')
+    expect(renamed.registry.get(renamed.legacyWorkspace.id)?.title).toBe('My Custom Default')
+  })
+
+  it('fails safely without altering legacy state when target preparation fails, handles same-path no-op, serializes concurrent calls, and matches win32 case-insensitively', async () => {
+    const h = await legacySetup()
+    const warn = vi.spyOn(h.ctx.logger, 'warn').mockImplementation(() => {})
+
+    // 1. Target resolver failure
+    h.resolveTarget.mockRejectedValueOnce(new Error('documents unavailable'))
+    await expect(h.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget: h.resolveTarget,
+    })).resolves.toBeUndefined()
+    expect(h.registry.defaultWorkspaceId).toBe(h.legacyWorkspace.id)
+    expect(warn).toHaveBeenCalledOnce()
+
+    // 2. Relative target path
+    h.resolveTarget.mockResolvedValueOnce('relative/path')
+    await expect(h.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget: h.resolveTarget,
+    })).resolves.toBeUndefined()
+    expect(h.registry.defaultWorkspaceId).toBe(h.legacyWorkspace.id)
+
+    // 3. Target path occupied by a regular file
+    await mkdir(join(h.docsRoot, 'tpcowork'), { recursive: true })
+    await writeFile(h.targetPath, 'occupied')
+    await expect(h.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget: h.resolveTarget,
+    })).resolves.toBeUndefined()
+    expect(h.registry.defaultWorkspaceId).toBe(h.legacyWorkspace.id)
+    await rm(h.targetPath)
+
+    // 4. Same canonical path is a no-op
+    await expect(h.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      resolveTarget: async () => h.legacyWorkspace.path,
+    })).resolves.toBeUndefined()
+    expect(h.registry.defaultWorkspaceId).toBe(h.legacyWorkspace.id)
+
+    // 5. Concurrent calls are serialized and idempotent
+    const [first, second] = await Promise.all([
+      h.registry.reconcileLegacyDefault({
+        legacyApplicationDirectories: ['deepseek-harness'],
+        resolveTarget: h.resolveTarget,
+      }),
+      h.registry.reconcileLegacyDefault({
+        legacyApplicationDirectories: ['deepseek-harness'],
+        resolveTarget: h.resolveTarget,
+      }),
+    ])
+    expect(first?.mode).toBe('replaced')
+    expect(second).toBeUndefined()
+
+    // 6. Case-insensitive matching on win32
+    const win = await legacySetup({ legacyAppDir: 'DeepSeek-Harness', leafDir: 'Default-Workspace' })
+    win.setSessions([header('win-session', win.legacyWorkspace.path.toLowerCase())])
+    // Without sessions service provided on a separate instance to cover optional ctx.get('sessions') branch too
+    const winResult = await win.registry.reconcileLegacyDefault({
+      legacyApplicationDirectories: ['deepseek-harness'],
+      defaultDirectoryName: 'default-workspace',
+      platform: 'win32',
+      resolveTarget: win.resolveTarget,
+    })
+    expect(winResult?.mode).toBe('archived')
+  })
+})
+
 // The registry knows no family: the providers merge theirs, and this suite merges its own.
 declare module '@deepseek-ai/dsh-workspace/types' {
   interface SessionActivityKindMap {

@@ -112,7 +112,7 @@ export function WorkspacePickFlow({
   const items: MenuEntry[] = pinAdd
     ? workspaces.map(workspace => ({
       id: workspace.workspaceId,
-      label: workspaceDisplayTitle(workspace.title, t('workspace.defaultName')),
+      label: workspaceDisplayTitle(workspace.title, t('workspace.defaultName'), t('workspace.legacyDefaultName')),
       icon: <IconFolderCloseRegular size={16} />,
       disabled: flowBusy,
     }))

@@ -8,23 +8,41 @@
 
 /**
  * Leaf directory name of the first-use Workspace under
- * `<Documents>/deepseek-harness`. Language-neutral, so one installation keeps
- * one on-disk path across language switches. The registry derives the initial
- * title from this same segment, which is the title
+ * `<Documents>/<applicationDirectory>`. Language-neutral, so one installation
+ * keeps one on-disk path across language switches. The registry derives the
+ * initial title from this same segment, which is the title
  * {@link workspaceDisplayTitle} recognizes as automatic.
  */
 export const DEFAULT_WORKSPACE_DIRECTORY = 'default-workspace'
 
 /**
+ * Stored title assigned to a legacy default Workspace retained after an
+ * automatic migration so browser consumers can label it in the reader's
+ * language.
+ */
+export const LEGACY_DEFAULT_WORKSPACE_TITLE = 'legacy-default-workspace'
+
+/**
  * The text one Workspace is labeled with. A Workspace still carrying the
- * automatic first-use title reads as the caller's localized default name; every
- * other title reads verbatim in every language. A title the user typed as
- * exactly {@link DEFAULT_WORKSPACE_DIRECTORY} is labeled as the default too;
+ * automatic first-use title reads as the caller's localized default name; a
+ * retained legacy default Workspace reads as `localizedLegacy` when provided;
+ * every other title reads verbatim in every language. A title the user typed
+ * as exactly {@link DEFAULT_WORKSPACE_DIRECTORY} or
+ * {@link LEGACY_DEFAULT_WORKSPACE_TITLE} follows the same display mapping;
  * nothing else depends on the distinction.
  * @param title - stored Workspace title.
  * @param localizedDefault - the default Workspace name in the active language.
+ * @param localizedLegacy - the retained legacy default Workspace name in the active language.
  * @returns the title to display.
  */
-export function workspaceDisplayTitle(title: string, localizedDefault: string): string {
-  return title === DEFAULT_WORKSPACE_DIRECTORY ? localizedDefault : title
+export function workspaceDisplayTitle(
+  title: string,
+  localizedDefault: string,
+  localizedLegacy?: string,
+): string {
+  if (title === DEFAULT_WORKSPACE_DIRECTORY) return localizedDefault
+  if (title === LEGACY_DEFAULT_WORKSPACE_TITLE && localizedLegacy !== undefined && localizedLegacy.length > 0) {
+    return localizedLegacy
+  }
+  return title
 }

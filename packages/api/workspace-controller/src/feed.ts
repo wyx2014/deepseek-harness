@@ -70,13 +70,21 @@ export class WorkspaceFeed {
 
   /**
    * Read the complete current projection synchronously.
-   * @returns all active Workspaces plus archived and pinned Session identities.
+   * @returns all active Workspaces plus archived, pinned, and default Workspace identities.
    */
   baseline(): WorkspaceBaseline {
+    const defaultWorkspaceId = this.ctx.workspaceRegistry.defaultWorkspaceId
+    const migration = this.ctx.workspaceRegistry.getDefaultWorkspaceMigration()
+    const previousDefaultWorkspaceId =
+      defaultWorkspaceId !== undefined && migration?.toWorkspaceId === defaultWorkspaceId
+        ? migration.fromWorkspaceId
+        : undefined
     return {
       items: this.ctx.workspaceRegistry.list().map(workspaceView),
       archivedSessionIds: [...this.ctx.workspaceRegistry.archivedSessionIds],
       pinnedSessionIds: [...this.ctx.workspaceRegistry.pinnedSessionIds],
+      ...(defaultWorkspaceId === undefined ? {} : { defaultWorkspaceId }),
+      ...(previousDefaultWorkspaceId === undefined ? {} : { previousDefaultWorkspaceId }),
     }
   }
 

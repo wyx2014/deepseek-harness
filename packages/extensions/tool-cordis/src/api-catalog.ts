@@ -3968,6 +3968,24 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'the initialized Workspace, or undefined when automatic creation is ineligible.',
       },
       {
+        signature: 'getDefaultWorkspaceMigration(): DefaultWorkspaceMigrationRecord | undefined',
+        description: 'Read the durable record of the automatic legacy default Workspace migration.',
+        parameters: [],
+        returns: 'the migration record when a migration occurred, or `undefined`.',
+      },
+      {
+        signature: 'registerLegacyDefaultRetentionGuard(guard: LegacyDefaultRetentionGuard): () => void',
+        description: 'Register a retention guard consulted before an empty legacy default Workspace is replaced and removed. Returning `true` or throwing keeps the legacy Workspace in archived mode.',
+        parameters: [{ name: 'guard', description: 'predicate inspected during {@link reconcileLegacyDefault}.' }],
+        returns: 'disposer that unregisters the guard.',
+      },
+      {
+        signature: 'reconcileLegacyDefault(options: ReconcileLegacyDefaultOptions): Promise<DefaultWorkspaceMigrationRecord | undefined>',
+        description: 'Migrate an active legacy default Workspace to a replacement directory. Runs a synchronous zero-I/O fast path when no legacy directory matches, then serializes on the registry operation queue for idempotency. An empty legacy Workspace with no sessions, no substantive files, and no retaining guard is replaced and removed; any other legacy Workspace is kept intact with its sessions and renamed to `legacyTitle` unless the user renamed it. Target directory preparation failures log a warning and leave the legacy Workspace untouched so a subsequent startup can retry.',
+        parameters: [{ name: 'options', description: 'legacy directory names and target directory resolver.' }],
+        returns: 'the persisted migration record, or `undefined` when no migration applied.',
+      },
+      {
         signature: 'get(id: WorkspaceId): Workspace | undefined',
         description: 'Look up a workspace by id.',
         parameters: [{ name: 'id', description: 'Workspace id.' }],
@@ -4697,6 +4715,14 @@ export const EVENT_API: readonly EventApiEntry[] = [
     parameters: [{ name: 'info', description: 'the run\'s identity snapshot (id + meta).' }],
   },
   {
+    name: 'workspace/default-migrated',
+    mode: 'emit',
+    signature: '\'workspace/default-migrated\'(record: DefaultWorkspaceMigrationRecord): void',
+    summary: 'Emitted after a legacy default Workspace has been migrated to the configured replacement directory and persisted in durable state.',
+    description: 'Emitted after a legacy default Workspace has been migrated to the configured replacement directory and persisted in durable state.',
+    parameters: [{ name: 'record', description: 'Durable summary of the completed migration.' }],
+  },
+  {
     name: 'workspace/session-activity',
     mode: 'waterfall',
     signature: '\'workspace/session-activity\'( request: SessionActivityRequest, next: () => Promise<readonly SessionActivity[]>, ): Promise<readonly SessionActivity[]>',
@@ -5393,6 +5419,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type DeepSeekLlmApiJson = null | boolean | number | string | DeepSeekLlmApiJson[] | {\n    [key: string]: DeepSeekLlmApiJson;\n};',
   },
   {
+    name: 'DefaultWorkspaceMigrationRecord',
+    declaration: 'export interface DefaultWorkspaceMigrationRecord {\n    readonly fromWorkspaceId: WorkspaceId;\n    readonly fromPath: string;\n    readonly toWorkspaceId: WorkspaceId;\n    readonly toPath: string;\n    readonly mode: \'replaced\' | \'archived\';\n    readonly migratedAt: string;\n}',
+  },
+  {
     name: 'DeliveryRetentionBounds',
     declaration: 'export interface DeliveryRetentionBounds {\n    readonly days: number;\n    readonly records: number;\n}',
   },
@@ -5955,6 +5985,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'KvUnitDescriptor',
     declaration: 'export interface KvUnitDescriptor {\n    readonly name: string;\n    readonly version: number;\n    readonly tables: readonly string[];\n    readonly hasGlobal: boolean;\n    readonly layout?: \'single\' | \'per-record\';\n    readonly compatibleVersions?: readonly number[];\n}',
+  },
+  {
+    name: 'LegacyDefaultRetentionGuard',
+    declaration: 'export type LegacyDefaultRetentionGuard = (workspace: WorkspaceRecord) => boolean | Promise<boolean>;',
   },
   {
     name: 'LlmAdapter',
@@ -6719,6 +6753,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ReasoningEffortId',
     declaration: 'export type ReasoningEffortId = Branded<\'ReasoningEffortId\'>;',
+  },
+  {
+    name: 'ReconcileLegacyDefaultOptions',
+    declaration: 'export interface ReconcileLegacyDefaultOptions {\n    readonly legacyApplicationDirectories: readonly string[];\n    readonly resolveTarget: () => Promise<string>;\n    readonly defaultDirectoryName?: string;\n    readonly legacyTitle?: string;\n    readonly platform?: NodeJS.Platform;\n}',
   },
   {
     name: 'RecurringScheduleRecord',
@@ -8818,7 +8856,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'WorkspaceBaseline',
-    declaration: 'export interface WorkspaceBaseline {\n    readonly items: readonly WorkspaceView[];\n    readonly archivedSessionIds: readonly SessionId[];\n    readonly pinnedSessionIds: readonly SessionId[];\n}',
+    declaration: 'export interface WorkspaceBaseline {\n    readonly items: readonly WorkspaceView[];\n    readonly archivedSessionIds: readonly SessionId[];\n    readonly pinnedSessionIds: readonly SessionId[];\n    readonly defaultWorkspaceId?: WorkspaceId;\n    readonly previousDefaultWorkspaceId?: WorkspaceId;\n}',
   },
   {
     name: 'WorkspaceByteRange',
@@ -8923,6 +8961,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'WorkspacePinValue',
     declaration: 'export interface WorkspacePinValue {\n    readonly pinnedSessionIds: readonly SessionId[];\n}',
+  },
+  {
+    name: 'WorkspaceRecord',
+    declaration: 'export type WorkspaceRecord = z.infer<typeof workspaceRecord>;',
   },
   {
     name: 'WorkspaceRenameRequest',

@@ -105,7 +105,7 @@ export function ConversationContent(props: ConversationContentProps) {
           : workspaceLabel(cwd)))
   const chipTitle = storedChipTitle === undefined
     ? undefined
-    : workspaceDisplayTitle(storedChipTitle, t('workspace.defaultName'))
+    : workspaceDisplayTitle(storedChipTitle, t('workspace.defaultName'), t('workspace.legacyDefaultName'))
 
   const heroWorkspaceRow = (
     <div className={css.heroWorkspaceRow}>

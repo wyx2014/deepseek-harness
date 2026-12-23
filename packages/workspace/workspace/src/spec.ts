@@ -32,6 +32,26 @@ export const workspaceRecord = z.object({
 /** One stored workspace record, inferred from {@link workspaceRecord}. */
 export type WorkspaceRecord = z.infer<typeof workspaceRecord>
 
+/** Durable record of one automatic legacy default Workspace migration. */
+export interface DefaultWorkspaceMigrationRecord {
+  readonly fromWorkspaceId: WorkspaceId
+  readonly fromPath: string
+  readonly toWorkspaceId: WorkspaceId
+  readonly toPath: string
+  readonly mode: 'replaced' | 'archived'
+  readonly migratedAt: string
+}
+
+/** Zod schema validating {@link DefaultWorkspaceMigrationRecord} at durable storage load. */
+export const defaultWorkspaceMigrationRecord = z.object({
+  fromWorkspaceId: workspaceId,
+  fromPath: z.string(),
+  toWorkspaceId: workspaceId,
+  toPath: z.string(),
+  mode: z.enum(['replaced', 'archived']),
+  migratedAt: z.string(),
+})
+
 /**
  * Recoverable two-write mutation marker. The marker is persisted before the
  * record/order pair can diverge, so startup can distinguish an interrupted
@@ -58,6 +78,8 @@ export const workspaceDomainState = z.object({
   initialized: z.boolean(),
   /** First-use Workspace identity, retained after its registration is deleted. */
   defaultWorkspaceId: workspaceId.optional(),
+  /** Durable summary of the automatic legacy default Workspace migration, when one occurred. */
+  defaultWorkspaceMigration: defaultWorkspaceMigrationRecord.optional(),
   workspaceIds: z.array(workspaceId),
   archivedSessionIds: z.array(sessionId).default([]),
   pinnedSessionIds: z.array(sessionId).default([]),

@@ -155,6 +155,10 @@ export interface WorkspaceBaseline {
   readonly archivedSessionIds: readonly SessionId[]
   /** Registry-global pin set, most recently pinned first. */
   readonly pinnedSessionIds: readonly SessionId[]
+  /** Durable default Workspace identity, when one has been initialized. */
+  readonly defaultWorkspaceId?: WorkspaceId
+  /** Previous default Workspace identity migrated to `defaultWorkspaceId`. */
+  readonly previousDefaultWorkspaceId?: WorkspaceId
 }
 
 /**

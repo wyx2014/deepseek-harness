@@ -6,7 +6,8 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { mkdir, stat } from 'node:fs/promises'
+import { mkdir, readdir, rmdir, stat, unlink } from 'node:fs/promises'
+import { dirname, join, posix, win32 } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-persistence'
@@ -17,14 +18,14 @@ import type { WorkspaceEntityHost } from './entity.ts'
 export { WorkspaceMoveInvalidError } from './entity.ts'
 import { defaultWorkspaceTitle, fullyQualifiedWorkspacePath, realpathNormalize } from './paths.ts'
 import { workspaceDomainSpec } from './spec.ts'
-import type { WorkspaceDomainState, WorkspaceRecord } from './spec.ts'
+import type { DefaultWorkspaceMigrationRecord, WorkspaceDomainState, WorkspaceRecord } from './spec.ts'
 import type { SessionActivity, Workspace, WorkspaceId as WorkspaceIdBrand } from './types.ts'
 
 export type {
   SessionActivity, SessionActivityItem, SessionActivityKind, SessionActivityKindMap, Workspace,
 } from './types.ts'
-export { workspaceDomainState, workspaceRecord, workspaceDomainSpec } from './spec.ts'
-export type { WorkspaceDomainState, WorkspaceRecord } from './spec.ts'
+export { defaultWorkspaceMigrationRecord, workspaceDomainState, workspaceRecord, workspaceDomainSpec } from './spec.ts'
+export type { DefaultWorkspaceMigrationRecord, WorkspaceDomainState, WorkspaceRecord } from './spec.ts'
 export { realpathNormalize } from './paths.ts'
 
 /** Identifies one workspace record (see `src/types.ts` for the brand rationale). */
@@ -110,6 +111,27 @@ export interface ArchiveSessionOptions {
   readonly stopActivity?: boolean
 }
 
+/**
+ * Guard callback asked before an empty legacy default Workspace is replaced
+ * and removed. Returning `true` (or rejecting) retains the legacy Workspace in
+ * archived mode so external references such as automations stay valid.
+ */
+export type LegacyDefaultRetentionGuard = (workspace: WorkspaceRecord) => boolean | Promise<boolean>
+
+/** Options for {@link WorkspaceRegistry.reconcileLegacyDefault}. */
+export interface ReconcileLegacyDefaultOptions {
+  /** Legacy application directory names eligible for automatic migration. */
+  readonly legacyApplicationDirectories: readonly string[]
+  /** Resolve the target default Workspace directory; called only when a legacy default matches. */
+  readonly resolveTarget: () => Promise<string>
+  /** Fixed leaf directory name of the default Workspace; defaults to `'default-workspace'`. */
+  readonly defaultDirectoryName?: string
+  /** Stored title assigned to an archived legacy default Workspace; defaults to `'legacy-default-workspace'`. */
+  readonly legacyTitle?: string
+  /** Host platform; injectable for deterministic path matching tests. */
+  readonly platform?: NodeJS.Platform
+}
+
 declare module '@deepseek-ai/cordis' {
   interface Context {
     workspaceRegistry: WorkspaceRegistry
@@ -145,7 +167,53 @@ declare module '@deepseek-ai/cordis' {
      * @mode parallel
      */
     'workspace/session-stop'(request: SessionActivityRequest): Promise<void> | void
+    /**
+     * Emitted after a legacy default Workspace has been migrated to the
+     * configured replacement directory and persisted in durable state.
+     * @param record - Durable summary of the completed migration.
+     * @mode emit
+     */
+    'workspace/default-migrated'(record: DefaultWorkspaceMigrationRecord): void
   }
+}
+
+const DEFAULT_WORKSPACE_DIRECTORY_NAME = 'default-workspace'
+const LEGACY_DEFAULT_WORKSPACE_TITLE_NAME = 'legacy-default-workspace'
+const IGNORED_LEGACY_DIR_ENTRIES = new Set(['.ds_store', 'desktop.ini', 'thumbs.db'])
+
+function isErrno(error: unknown, code: string): boolean {
+  return error instanceof Error && 'code' in error && error.code === code
+}
+
+function normalizePathSegment(segment: string, platform: NodeJS.Platform): string {
+  return platform === 'win32' ? segment.toLowerCase() : segment
+}
+
+function normalizePathForCompare(path: string, platform: NodeJS.Platform): string {
+  const pathApi = platform === 'win32' ? win32 : posix
+  const normalized = pathApi.normalize(path)
+  const root = pathApi.parse(normalized).root
+  const trimmed = normalized.length > root.length
+    ? normalized.replace(/[\\/]+$/, '')
+    : normalized
+  return platform === 'win32' ? trimmed.toLowerCase() : trimmed
+}
+
+function matchesLegacyDefaultPath(
+  workspacePath: string,
+  defaultDirectoryName: string,
+  legacyApplicationDirectories: readonly string[],
+  platform: NodeJS.Platform,
+): boolean {
+  const pathApi = platform === 'win32' ? win32 : posix
+  const leaf = pathApi.basename(workspacePath)
+  if (normalizePathSegment(leaf, platform) !== normalizePathSegment(defaultDirectoryName, platform)) {
+    return false
+  }
+  const parentName = pathApi.basename(pathApi.dirname(workspacePath))
+  if (parentName === '') return false
+  const expectedParent = normalizePathSegment(parentName, platform)
+  return legacyApplicationDirectories.some(dir => normalizePathSegment(dir, platform) === expectedParent)
 }
 
 interface BootstrapGroup {
@@ -178,6 +246,7 @@ export class WorkspaceRegistry extends Service {
   private readonly sessionPaths = new Map<SessionId, string>()
   private readonly missingSessionPaths = new Set<SessionId>()
   private readonly invalidSessionPaths = new Map<SessionId, string>()
+  private readonly legacyDefaultRetentionGuards = new Set<LegacyDefaultRetentionGuard>()
   private operationTail: Promise<void> = Promise.resolve()
 
   private readonly host: WorkspaceEntityHost = {
@@ -198,7 +267,10 @@ export class WorkspaceRegistry extends Service {
   /** Open the domain, finish bootstrap when required, and rebuild the ordered cache. */
   protected async [Service.init](): Promise<void> {
     const domain = await this.ctx.storageDomain.open(workspaceDomainSpec)
-    this.ctx.effect(() => () => domain.close(), 'workspace.domainClose')
+    this.ctx.effect(() => () => {
+      this.legacyDefaultRetentionGuards.clear()
+      return domain.close()
+    }, 'workspace.domainClose')
     this.table = domain.table('workspaces')
     this.global = domain.global
     this.state = domain.global.get()
@@ -285,6 +357,132 @@ export class WorkspaceRegistry extends Service {
       // A Session can start outside the registry queue while directory preparation awaits I/O.
       if ((await this.listStoredHeaders()).length > 0 || sessions.list().length > 0) return undefined
       return this.createCanonical(canonical, defaultWorkspaceTitle(path), true)
+    })
+  }
+
+  /**
+   * Durable first-use default Workspace identity, when one has been initialized.
+   * @returns the default Workspace id, or `undefined` before initialization.
+   */
+  get defaultWorkspaceId(): WorkspaceId | undefined {
+    return this.requireState().defaultWorkspaceId
+  }
+
+  /**
+   * Read the durable record of the automatic legacy default Workspace migration.
+   * @returns the migration record when a migration occurred, or `undefined`.
+   */
+  getDefaultWorkspaceMigration(): DefaultWorkspaceMigrationRecord | undefined {
+    return this.requireState().defaultWorkspaceMigration
+  }
+
+  /**
+   * Register a retention guard consulted before an empty legacy default
+   * Workspace is replaced and removed. Returning `true` or throwing keeps the
+   * legacy Workspace in archived mode.
+   * @param guard - predicate inspected during {@link reconcileLegacyDefault}.
+   * @returns disposer that unregisters the guard.
+   */
+  registerLegacyDefaultRetentionGuard(guard: LegacyDefaultRetentionGuard): () => void {
+    this.legacyDefaultRetentionGuards.add(guard)
+    return () => {
+      this.legacyDefaultRetentionGuards.delete(guard)
+    }
+  }
+
+  /**
+   * Migrate an active legacy default Workspace to a replacement directory.
+   * Runs a synchronous zero-I/O fast path when no legacy directory matches,
+   * then serializes on the registry operation queue for idempotency. An empty
+   * legacy Workspace with no sessions, no substantive files, and no retaining
+   * guard is replaced and removed; any other legacy Workspace is kept intact
+   * with its sessions and renamed to `legacyTitle` unless the user renamed it.
+   * Target directory preparation failures log a warning and leave the legacy
+   * Workspace untouched so a subsequent startup can retry.
+   * @param options - legacy directory names and target directory resolver.
+   * @returns the persisted migration record, or `undefined` when no migration applied.
+   */
+  reconcileLegacyDefault(options: ReconcileLegacyDefaultOptions): Promise<DefaultWorkspaceMigrationRecord | undefined> {
+    const defaultDirectoryName = options.defaultDirectoryName ?? DEFAULT_WORKSPACE_DIRECTORY_NAME
+    const legacyTitle = options.legacyTitle ?? LEGACY_DEFAULT_WORKSPACE_TITLE_NAME
+    const platform = options.platform ?? process.platform
+
+    const findLegacyDefault = (): WorkspaceEntity | undefined => {
+      if (options.legacyApplicationDirectories.length === 0) return undefined
+      const state = this.requireState()
+      if (state.defaultWorkspaceId === undefined) return undefined
+      const entity = this.entities.get(state.defaultWorkspaceId)
+      if (entity === undefined) return undefined
+      if (!matchesLegacyDefaultPath(entity.path, defaultDirectoryName, options.legacyApplicationDirectories, platform)) {
+        return undefined
+      }
+      return entity
+    }
+
+    if (findLegacyDefault() === undefined) return Promise.resolve(undefined)
+
+    return this.enqueueOperation(async () => {
+      const oldEntity = findLegacyDefault()
+      if (oldEntity === undefined) return undefined
+      const oldRecord = this.requireTable().get(oldEntity.id) as WorkspaceRecord
+
+      let canonicalTarget: string
+      try {
+        const targetPath = await options.resolveTarget()
+        if (!fullyQualifiedWorkspacePath(targetPath)) {
+          throw new TypeError(`Workspace path is not fully qualified: '${targetPath}'`)
+        }
+        await mkdir(targetPath, { recursive: true })
+        canonicalTarget = await realpathNormalize(targetPath)
+      } catch (error: unknown) {
+        this.ctx.logger.warn(
+          `workspace: legacy default Workspace migration skipped because target preparation failed: ${String(error)}`,
+        )
+        return undefined
+      }
+      if (canonicalTarget === oldEntity.path) return undefined
+
+      const noSessions = oldRecord.sessionIds.length === 0
+        && !(await this.hasSessionsAtPath(oldEntity.path, platform))
+      const legacyDir = noSessions
+        ? await this.inspectLegacyDirectory(oldEntity.path)
+        : { empty: false as const }
+      const replaceCleanup = legacyDir.empty && !(await this.shouldRetainLegacyDefault(oldRecord))
+        ? legacyDir
+        : undefined
+      const mode: DefaultWorkspaceMigrationRecord['mode'] = replaceCleanup !== undefined
+        ? 'replaced'
+        : 'archived'
+
+      const newEntity = await this.createCanonical(canonicalTarget, defaultDirectoryName)
+      if (mode === 'archived' && oldEntity.title === defaultDirectoryName) {
+        await oldEntity.setTitle(this.disambiguateTitle(legacyTitle, oldEntity.id))
+      }
+
+      const migration: DefaultWorkspaceMigrationRecord = {
+        fromWorkspaceId: oldEntity.id,
+        fromPath: oldEntity.path,
+        toWorkspaceId: newEntity.id,
+        toPath: newEntity.path,
+        mode,
+        migratedAt: new Date().toISOString(),
+      }
+      const latest = this.requireState()
+      const workspaceIds = [newEntity.id, ...latest.workspaceIds.filter(id => id !== newEntity.id)]
+      await this.setState({
+        ...latest,
+        defaultWorkspaceId: newEntity.id,
+        defaultWorkspaceMigration: migration,
+        workspaceIds,
+      })
+
+      if (replaceCleanup !== undefined) {
+        await this.deleteKnown(oldEntity.id)
+        await this.cleanupEmptyLegacyDirectory(oldEntity.path, replaceCleanup.exists, replaceCleanup.ignoredFiles)
+      }
+
+      this.ctx.emit('workspace/default-migrated', migration)
+      return migration
     })
   }
 
@@ -903,6 +1101,104 @@ export class WorkspaceRegistry extends Service {
   private async setState(state: WorkspaceDomainState): Promise<void> {
     await (this.global as DomainGlobal<WorkspaceDomainState>).set(state)
     this.state = state
+  }
+
+  private async hasSessionsAtPath(targetCanonicalPath: string, platform: NodeJS.Platform): Promise<boolean> {
+    const normalizedTarget = normalizePathForCompare(targetCanonicalPath, platform)
+    let headers: SessionHeader[]
+    try {
+      const stored = await this.listStoredHeaders()
+      const live = this.ctx.get('sessions')?.list().map(session => session.header) ?? []
+      headers = [...stored, ...live]
+    } catch (error: unknown) {
+      this.ctx.logger.warn(
+        `workspace: could not read session headers during legacy default check; retaining legacy Workspace: ${String(error)}`,
+      )
+      return true
+    }
+    for (const header of headers) {
+      if (header.cwd === undefined) continue
+      if (normalizePathForCompare(header.cwd, platform) === normalizedTarget) return true
+      try {
+        const canonical = await realpathNormalize(header.cwd)
+        if (canonical === targetCanonicalPath) return true
+      } catch (_error: unknown) {
+        // Missing or unresolvable session cwd was already checked by normalized path equality above.
+      }
+    }
+    return false
+  }
+
+  private async inspectLegacyDirectory(legacyPath: string): Promise<
+    | { readonly empty: true; readonly exists: boolean; readonly ignoredFiles: readonly string[] }
+    | { readonly empty: false }
+  > {
+    let entries
+    try {
+      entries = await readdir(legacyPath, { withFileTypes: true })
+    } catch (error: unknown) {
+      if (isErrno(error, 'ENOENT')) return { empty: true, exists: false, ignoredFiles: [] }
+      this.ctx.logger.warn(
+        `workspace: could not inspect legacy default directory '${legacyPath}'; retaining legacy Workspace: ${String(error)}`,
+      )
+      return { empty: false }
+    }
+    const ignoredFiles: string[] = []
+    for (const entry of entries) {
+      if (!entry.isFile() || !IGNORED_LEGACY_DIR_ENTRIES.has(entry.name.toLowerCase())) {
+        return { empty: false }
+      }
+      ignoredFiles.push(entry.name)
+    }
+    return { empty: true, exists: true, ignoredFiles }
+  }
+
+  private async shouldRetainLegacyDefault(record: WorkspaceRecord): Promise<boolean> {
+    for (const guard of [...this.legacyDefaultRetentionGuards]) {
+      try {
+        if (await guard({ ...record, sessionIds: [...record.sessionIds] })) return true
+      } catch (error: unknown) {
+        this.ctx.logger.warn(
+          `workspace: legacy default retention guard failed; retaining legacy Workspace '${record.path}': ${String(error)}`,
+        )
+        return true
+      }
+    }
+    return false
+  }
+
+  private disambiguateTitle(baseTitle: string, excludeId: WorkspaceId): string {
+    const used = new Set<string>()
+    for (const entity of this.entities.values()) {
+      if (entity.id !== excludeId) used.add(entity.title)
+    }
+    if (!used.has(baseTitle)) return baseTitle
+    let suffix = 1
+    while (used.has(`${baseTitle} (${suffix})`)) suffix += 1
+    return `${baseTitle} (${suffix})`
+  }
+
+  private async cleanupEmptyLegacyDirectory(
+    legacyPath: string,
+    exists: boolean,
+    ignoredFiles: readonly string[],
+  ): Promise<void> {
+    if (exists) {
+      try {
+        for (const file of ignoredFiles) await unlink(join(legacyPath, file))
+        await rmdir(legacyPath)
+      } catch (error: unknown) {
+        this.ctx.logger.warn(
+          `workspace: could not remove empty legacy default directory '${legacyPath}': ${String(error)}`,
+        )
+        return
+      }
+    }
+    try {
+      await rmdir(dirname(legacyPath))
+    } catch (_error: unknown) {
+      // Parent legacy application directory may hold other files or already be absent.
+    }
   }
 
   private enqueueOperation<T>(operation: () => Promise<T>): Promise<T> {

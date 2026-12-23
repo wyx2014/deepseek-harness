@@ -35,6 +35,10 @@ export interface WorkspaceSnapshot {
   readonly archivedSessionIds: WorkspaceArchiveValue['archivedSessionIds']
   /** Complete registry-global pin set, most recently pinned first. */
   readonly pinnedSessionIds: WorkspacePinValue['pinnedSessionIds']
+  /** Durable default Workspace identity, when one has been initialized. */
+  readonly defaultWorkspaceId?: WorkspaceId
+  /** Previous default Workspace identity migrated to `defaultWorkspaceId`. */
+  readonly previousDefaultWorkspaceId?: WorkspaceId
   readonly state: 'idle' | 'loading' | 'error'
   readonly phase: WorkspaceListPhase
   readonly error: RemoteFailure | null
@@ -63,6 +67,8 @@ export class ClientWorkspaceModel implements WorkspaceFollowSink {
   private items: readonly WorkspaceView[] = []
   private archivedSessionIds: WorkspaceArchiveValue['archivedSessionIds'] = []
   private pinnedSessionIds: WorkspacePinValue['pinnedSessionIds'] = []
+  private defaultWorkspaceId: WorkspaceId | undefined
+  private previousDefaultWorkspaceId: WorkspaceId | undefined
   private state: WorkspaceSnapshot['state'] = 'loading'
   private phase: WorkspaceListPhase = 'pending'
   private error: RemoteFailure | null = null
@@ -108,7 +114,10 @@ export class ClientWorkspaceModel implements WorkspaceFollowSink {
    */
   async initializeDefault(signal?: AbortSignal): Promise<RemoteResult<WorkspaceValue | undefined>> {
     const result = await this.remote.initializeDefault(signal)
-    if (result.ok && result.value !== undefined) this.upsert(result.value.workspace)
+    if (result.ok && result.value !== undefined) {
+      this.defaultWorkspaceId = result.value.workspace.workspaceId
+      this.upsert(result.value.workspace)
+    }
     return result
   }
 
@@ -265,6 +274,8 @@ export class ClientWorkspaceModel implements WorkspaceFollowSink {
     this.orderFrameGeneration++
     this.archiveRequestSeq++
     this.pinRequestSeq++
+    this.defaultWorkspaceId = baseline.defaultWorkspaceId
+    this.previousDefaultWorkspaceId = baseline.previousDefaultWorkspaceId
     this.installViews(baseline.items)
     this.installArchived(baseline.archivedSessionIds)
     this.installPinned(baseline.pinnedSessionIds)
@@ -350,6 +361,8 @@ export class ClientWorkspaceModel implements WorkspaceFollowSink {
       items: this.items,
       archivedSessionIds: this.archivedSessionIds,
       pinnedSessionIds: this.pinnedSessionIds,
+      ...(this.defaultWorkspaceId === undefined ? {} : { defaultWorkspaceId: this.defaultWorkspaceId }),
+      ...(this.previousDefaultWorkspaceId === undefined ? {} : { previousDefaultWorkspaceId: this.previousDefaultWorkspaceId }),
       state: this.state,
       phase: this.phase,
       error: this.error,

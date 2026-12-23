@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -10,8 +10,8 @@ import { RemoteError, type PeerId, type Principal, type RemoteInvocation } from 
 import WorkspaceRegistry from '@deepseek-ai/dsh-workspace'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import RemoteAccessService, { type RemoteAccessCondition, type RemoteAccessRole } from '@deepseek-ai/dsh-api-remote-access'
-import WorkspaceController from '../src/index.ts'
-import { DEFAULT_WORKSPACE_DIRECTORY } from '../src/default-workspace.ts'
+import WorkspaceController, { type Config as WorkspaceControllerConfig } from '../src/index.ts'
+import { DEFAULT_WORKSPACE_DIRECTORY, LEGACY_DEFAULT_WORKSPACE_TITLE } from '../src/default-workspace.ts'
 import { WorkspaceFeed } from '../src/feed.ts'
 import type { WorkspaceFollowFrame } from '../src/types.ts'
 import { MemoryStorageBackend } from '../../../storage/storage-domain/tests/helpers/memory-backend.ts'
@@ -51,7 +51,11 @@ function deferred<T>(): Deferred<T> {
   return { promise, resolve }
 }
 
-async function harness(options: { systemDocuments?: boolean } = {}) {
+async function harness(options: {
+  systemDocuments?: boolean
+  config?: Partial<WorkspaceControllerConfig>
+  beforeController?: (ctx: Context, root: string) => Promise<void> | void
+} = {}) {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'dsh-workspace-controller-')))
   tempDirs.push(root)
   const ctx = new Context()
@@ -71,7 +75,11 @@ async function harness(options: { systemDocuments?: boolean } = {}) {
     resources: { register: vi.fn(() => dispose) },
   } as never)
   new RemoteAccessService(ctx)
-  const controller = new WorkspaceController(ctx, options.systemDocuments === true ? {} : { documentsDirectory: root })
+  await options.beforeController?.(ctx, root)
+  const controller = new WorkspaceController(ctx, {
+    ...(options.systemDocuments === true ? {} : { documentsDirectory: root }),
+    ...options.config,
+  })
   return { controller, ctx, root, storageDomain }
 }
 
@@ -609,5 +617,209 @@ describe('first-use Remote', () => {
     vi.spyOn(ctx.workspaceRegistry, 'initializeDefault').mockRejectedValueOnce(new Error('permission denied'))
     await expect(controller.initializeDefault(new AbortController().signal))
       .rejects.toThrow('permission denied')
+  })
+
+  it('validates applicationDirectory and legacyApplicationDirectories and initializes under configured applicationDirectory', async () => {
+    await expect(harness({ config: { applicationDirectory: '../escape' } }))
+      .rejects.toThrow('single directory name')
+    await expect(harness({ config: { applicationDirectory: 'tpcowork', legacyApplicationDirectories: ['bad/name'] } }))
+      .rejects.toThrow('single directory name')
+
+    const { controller, root } = await harness({ config: { applicationDirectory: 'tpcowork' } })
+    const result = await controller.initializeDefault(new AbortController().signal)
+    expect(result!.workspace.path).toBe(join(root, 'tpcowork', DEFAULT_WORKSPACE_DIRECTORY))
+    expect(result!.workspace.title).toBe(DEFAULT_WORKSPACE_DIRECTORY)
+  })
+
+  it('reconciles a legacy default Workspace on appReady and delivers the migrated baseline without flicker', async () => {
+    let legacyId!: WorkspaceId
+    let commitReady: (() => void) | undefined
+    const { controller, ctx, root } = await harness({
+      config: {
+        applicationDirectory: 'tpcowork',
+        legacyApplicationDirectories: ['deepseek-harness', 'tpcowork'],
+      },
+      beforeController: async (bootCtx, bootRoot) => {
+        bootCtx.provide('appReady', {
+          onReady: (listener) => {
+            commitReady = listener
+            return () => { if (commitReady === listener) commitReady = undefined }
+          },
+        })
+        const legacyPath = join(bootRoot, 'deepseek-harness', DEFAULT_WORKSPACE_DIRECTORY)
+        const legacy = (await bootCtx.workspaceRegistry.initializeDefault(async () => legacyPath))!
+        legacyId = legacy.id
+        writeFileSync(join(legacy.path, 'existing.txt'), 'user-file')
+      },
+    })
+
+    // Trigger appReady after startup plugins have mounted.
+    commitReady?.()
+
+    const abort = new AbortController()
+    const iterator = controller.follow(abort.signal)[Symbol.asyncIterator]()
+    const frame = await nextFrame(iterator)
+    expect(frame.type).toBe('baseline')
+    if (frame.type !== 'baseline') throw new Error('expected baseline')
+    expect(frame.value.items.map(item => ({ path: item.path, title: item.title }))).toEqual([
+      { path: join(root, 'tpcowork', DEFAULT_WORKSPACE_DIRECTORY), title: DEFAULT_WORKSPACE_DIRECTORY },
+      { path: join(root, 'deepseek-harness', DEFAULT_WORKSPACE_DIRECTORY), title: LEGACY_DEFAULT_WORKSPACE_TITLE },
+    ])
+    expect(frame.value.defaultWorkspaceId).toBe(frame.value.items[0]!.workspaceId)
+    expect(frame.value.previousDefaultWorkspaceId).toBe(legacyId)
+    abort.abort()
+    await expect(iterator.next()).resolves.toEqual({ done: true, value: undefined })
+
+    // Verify non-owner access filtering for defaultWorkspaceId and previousDefaultWorkspaceId.
+    const guest: Principal = { kind: 'test-guest', guest: 'reader' }
+    const allowed = new Set<WorkspaceId>([frame.value.items[0]!.workspaceId])
+    ctx.remoteAccess.registerPolicy('test-guest', {
+      bindings: () => [
+        { role: FOLLOWER, resource: { kind: 'global' } },
+        ...[...allowed].map(id => ({ role: WORKSPACE_VIEWER, resource: { kind: 'workspace' as const, id } })),
+      ],
+    })
+    const guestController = Object.assign(Object.create(controller), { ctx: followerContext(ctx, guest) }) as WorkspaceController
+
+    // Guest allowed only new default sees defaultWorkspaceId but NOT previousDefaultWorkspaceId.
+    const guestAbort1 = new AbortController()
+    const guestIter1 = guestController.follow(guestAbort1.signal)[Symbol.asyncIterator]()
+    const guestFrame1 = await nextFrame(guestIter1)
+    expect(guestFrame1).toMatchObject({
+      type: 'baseline',
+      value: { defaultWorkspaceId: frame.value.items[0]!.workspaceId },
+    })
+    if (guestFrame1.type === 'baseline') {
+      expect(guestFrame1.value.previousDefaultWorkspaceId).toBeUndefined()
+    }
+    guestAbort1.abort()
+    await expect(guestIter1.next()).resolves.toEqual({ done: true, value: undefined })
+
+    // Guest allowed both sees both fields.
+    allowed.add(legacyId)
+    const guestAbort2 = new AbortController()
+    const guestIter2 = guestController.follow(guestAbort2.signal)[Symbol.asyncIterator]()
+    const guestFrame2 = await nextFrame(guestIter2)
+    expect(guestFrame2).toMatchObject({
+      type: 'baseline',
+      value: {
+        defaultWorkspaceId: frame.value.items[0]!.workspaceId,
+        previousDefaultWorkspaceId: legacyId,
+      },
+    })
+    guestAbort2.abort()
+    await expect(guestIter2.next()).resolves.toEqual({ done: true, value: undefined })
+
+    // Guest allowed neither sees neither field.
+    allowed.clear()
+    const guestAbort3 = new AbortController()
+    const guestIter3 = guestController.follow(guestAbort3.signal)[Symbol.asyncIterator]()
+    const guestFrame3 = await nextFrame(guestIter3)
+    if (guestFrame3.type === 'baseline') {
+      expect(guestFrame3.value.defaultWorkspaceId).toBeUndefined()
+      expect(guestFrame3.value.previousDefaultWorkspaceId).toBeUndefined()
+    }
+    guestAbort3.abort()
+    await expect(guestIter3.next()).resolves.toEqual({ done: true, value: undefined })
+  })
+
+  it('runs lazy 2a reconciliation before baseline and handles timeout, errors, and cancellation safely', async () => {
+    // 1. Lazy 2a reconciliation without prior ready event
+    let legacyId!: WorkspaceId
+    const { controller, root } = await harness({
+      config: {
+        applicationDirectory: 'tpcowork',
+        legacyApplicationDirectories: ['deepseek-harness'],
+      },
+      beforeController: async (bootCtx, bootRoot) => {
+        const legacyPath = join(bootRoot, 'deepseek-harness', DEFAULT_WORKSPACE_DIRECTORY)
+        legacyId = (await bootCtx.workspaceRegistry.initializeDefault(async () => legacyPath))!.id
+      },
+    })
+    const abort = new AbortController()
+    const iter = controller.follow(abort.signal)[Symbol.asyncIterator]()
+    const first = await nextFrame(iter)
+    expect(first.type).toBe('baseline')
+    if (first.type === 'baseline') {
+      expect(first.value.items).toHaveLength(1)
+      expect(first.value.items[0]!.path).toBe(join(root, 'tpcowork', DEFAULT_WORKSPACE_DIRECTORY))
+      expect(first.value.defaultWorkspaceId).toBe(first.value.items[0]!.workspaceId)
+      expect(first.value.previousDefaultWorkspaceId).toBe(legacyId)
+    }
+    abort.abort()
+    await expect(iter.next()).resolves.toEqual({ done: true, value: undefined })
+
+    // 2. Timeout bound prevents follow() from hanging when reconciliation stalls
+    const stalled = deferred<undefined>()
+    const slow = await harness({
+      config: {
+        applicationDirectory: 'tpcowork',
+        legacyApplicationDirectories: ['deepseek-harness'],
+        documentsLookupTimeoutMs: 15,
+      },
+    })
+    vi.spyOn(slow.ctx.workspaceRegistry, 'reconcileLegacyDefault').mockReturnValueOnce(stalled.promise)
+    const slowAbort = new AbortController()
+    const slowIter = slow.controller.follow(slowAbort.signal)[Symbol.asyncIterator]()
+    await expect(nextFrame(slowIter)).resolves.toMatchObject({ type: 'baseline' })
+    slowAbort.abort()
+    await expect(slowIter.next()).resolves.toEqual({ done: true, value: undefined })
+    stalled.resolve(undefined)
+
+    // 3. Unexpected reconcileLegacyDefault rejection is logged without breaking follow(); ready with empty legacy is no-op
+    const failing = await harness({
+      config: {
+        applicationDirectory: 'tpcowork',
+        legacyApplicationDirectories: ['deepseek-harness'],
+      },
+    })
+    const warn = vi.spyOn(failing.ctx.logger, 'warn').mockImplementation(() => {})
+    vi.spyOn(failing.ctx.workspaceRegistry, 'reconcileLegacyDefault').mockRejectedValueOnce(new Error('unexpected failure'))
+    const failAbort = new AbortController()
+    const failIter = failing.controller.follow(failAbort.signal)[Symbol.asyncIterator]()
+    await expect(nextFrame(failIter)).resolves.toMatchObject({ type: 'baseline' })
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('legacy default Workspace migration failed'))
+    failAbort.abort()
+    await expect(failIter.next()).resolves.toEqual({ done: true, value: undefined })
+
+    // 4. appReady with no legacyApplicationDirectories does not register; rejection after disposal stays silent
+    let plainReadySubscribed = false
+    const plain = await harness({
+      beforeController: (bootCtx) => {
+        bootCtx.provide('appReady', {
+          onReady: () => {
+            plainReadySubscribed = true
+            return () => {}
+          },
+        })
+      },
+    })
+    expect(plainReadySubscribed).toBe(false)
+    expect(plain.controller).toBeDefined()
+
+    let commitDisposeReady: (() => void) | undefined
+    const disposing = await harness({
+      config: {
+        applicationDirectory: 'tpcowork',
+        legacyApplicationDirectories: ['deepseek-harness'],
+      },
+      beforeController: (bootCtx) => {
+        bootCtx.provide('appReady', {
+          onReady: (listener) => {
+            commitDisposeReady = listener
+            return () => { if (commitDisposeReady === listener) commitDisposeReady = undefined }
+          },
+        })
+      },
+    })
+    const disposeWarn = vi.spyOn(disposing.ctx.logger, 'warn').mockImplementation(() => {})
+    const failingAfterDispose = Promise.withResolvers<undefined>()
+    vi.spyOn(disposing.ctx.workspaceRegistry, 'reconcileLegacyDefault').mockReturnValueOnce(failingAfterDispose.promise)
+    commitDisposeReady?.()
+    await disposing.ctx.fiber.dispose()
+    roots.splice(roots.indexOf(disposing.ctx), 1)
+    failingAfterDispose.reject(new Error('late disposal failure'))
+    await Promise.resolve()
+    expect(disposeWarn).not.toHaveBeenCalled()
   })
 })
