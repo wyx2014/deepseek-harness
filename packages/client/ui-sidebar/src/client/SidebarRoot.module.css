@@ -239,6 +239,11 @@
   overflow: visible;
 }
 
+/* Keep brand-row actions at their intrinsic width so `.brand` (`flex: 1`) yields first. */
+.logoRow > :global([data-slot='sidebar.brand.actions']) > * {
+  flex: none;
+}
+
 /* Brand group (figma I133:7632): the full wordmark rides the text ink
    (figma flows: the main-screen instance is black; blue is brand
    emphasis only). A button only in behavior (New Session shortcut): the

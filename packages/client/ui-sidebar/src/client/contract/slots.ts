@@ -30,6 +30,13 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
      */
     'sidebar.brand.name': { kind: 'single'; scope: 'root'; owner: SidebarBrandNameOwnerProps }
     /**
+     * Optional actions rendered to the right of the expanded brand in the logo
+     * row, before the non-macOS collapse toggle. Mounted directly without an
+     * extra wrapper so unoccupied registrations add no layout box or flex gap;
+     * unmounts when the sidebar collapses.
+     */
+    'sidebar.brand.actions': { kind: 'list'; scope: 'root'; owner: SidebarBrandActionsOwnerProps }
+    /**
      * Global panel icons. Each list id addresses the matching main panel;
      * the sidebar owns the button and resolves its label from list metadata.
      */
@@ -66,6 +73,12 @@ export interface SidebarBrandMarkOwnerProps {
 /** Empty owner share for the sidebar brand-name occupant. */
 export interface SidebarBrandNameOwnerProps {
   /** Marker field: the occupant owns its own content and width. */
+  children?: never
+}
+
+/** Empty owner share for a sidebar brand-row action occupant. */
+export interface SidebarBrandActionsOwnerProps {
+  /** Marker field: each action owns its own content and width. */
   children?: never
 }
 
@@ -188,6 +201,7 @@ export type SidebarRootComponentProps =
   & PropsRenderSlots<
     | 'sidebar.brand.mark'
     | 'sidebar.brand.name'
+    | 'sidebar.brand.actions'
     | 'sidebar.toggle.badge'
     | 'sidebar.panellist'
     | 'sidebar.panellist.actions'

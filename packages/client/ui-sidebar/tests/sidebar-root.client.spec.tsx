@@ -48,6 +48,12 @@ function mountShell({ collapsed = false, width = 300, shortcuts = [] }: {
   let footerActionOwner: SidebarFooterActionOwnerProps | undefined
   const brandMark = <span data-testid="custom-brand-mark">M</span>
   const brandName = <span data-testid="custom-brand-name">Custom Brand</span>
+  const brandActionClick = vi.fn()
+  const brandActions = (
+    <button type="button" data-testid="custom-brand-action" onClick={brandActionClick}>
+      Hot Skills
+    </button>
+  )
   let current = { collapsed, width }
   const root = () => (
     <SidebarRoot
@@ -65,6 +71,7 @@ function mountShell({ collapsed = false, width = 300, shortcuts = [] }: {
       ) => {
         if (key === 'sidebar.brand.mark') return brandMark
         if (key === 'sidebar.brand.name') return brandName
+        if (key === 'sidebar.brand.actions') return brandActions
         if (key === 'sidebar.toggle.badge') return null
         if (key === 'sidebar.settings') {
           settingsOwner = owner
@@ -84,6 +91,7 @@ function mountShell({ collapsed = false, width = 300, shortcuts = [] }: {
     startSession,
     toggleSidebar,
     trackEntryClick,
+    brandActionClick,
     regionOwner: () => {
       if (regionOwner === undefined) throw new Error('region owner not rendered')
       return regionOwner
@@ -213,6 +221,21 @@ describe('SidebarRoot shell', () => {
     />)
 
     expect(screen.getByText('DSH Local Build')).toBeTruthy()
+  })
+
+  it('renders brand actions beside the expanded brand without triggering New Session and unmounts them on collapse', () => {
+    vi.useFakeTimers()
+    const b = mountShell()
+    const action = screen.getByTestId('custom-brand-action')
+    expect(action.closest('button[aria-label="New session"]')).toBeNull()
+    fireEvent.click(action)
+    expect(b.brandActionClick).toHaveBeenCalledOnce()
+    expect(b.startSession).not.toHaveBeenCalled()
+
+    b.rerender({ collapsed: true })
+    expect(screen.getByTestId('custom-brand-action')).toBeTruthy()
+    act(() => { vi.advanceTimersByTime(200) })
+    expect(screen.queryByTestId('custom-brand-action')).toBeNull()
   })
 
   it('hands the region its wide flag and clamps expandSidebar to the collapsed state', () => {

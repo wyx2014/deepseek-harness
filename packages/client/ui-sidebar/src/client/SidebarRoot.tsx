@@ -306,6 +306,7 @@ export function SidebarRoot({
               </button>
             )
         })()}
+        {wide && renderSlot('sidebar.brand.actions', {})}
         {!darwinDesktop && toggle}
       </div>
 
