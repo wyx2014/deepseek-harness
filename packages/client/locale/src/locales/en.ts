@@ -35,6 +35,7 @@ export const en = {
   'back': 'Back',
   'brand.localBuild': 'TP Cowork',
   'workspace.defaultName': 'Default workspace',
+  'workspace.legacyDefaultName': 'Previous default workspace',
   'unknown': 'Unknown',
   'none': 'None',
   'truncated': 'Truncated',

@@ -2,6 +2,11 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   ClientWorkspaceModel, type WorkspaceRemote,
 } from '../src/client/index.ts'
+import {
+  DEFAULT_WORKSPACE_DIRECTORY,
+  LEGACY_DEFAULT_WORKSPACE_TITLE,
+  workspaceDisplayTitle,
+} from '../src/default-workspace.ts'
 import type {
   WorkspaceArchiveSessionRequest,
   WorkspaceArchiveValue,
@@ -568,5 +573,45 @@ describe('ClientWorkspaceModel', () => {
     expect(model.getSnapshot().items).toEqual([])
     model.removeView(wid('gone'))
     expect(model.getSnapshot().items).toEqual([])
+  })
+
+  it('propagates defaultWorkspaceId and previousDefaultWorkspaceId from baselines and initializeDefault', async () => {
+    const remote = new FakeWorkspaceRemote()
+    const model = modelFor(remote)
+    model.replaceBaseline({
+      items: [workspace('new-default'), workspace('old-default')],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+      defaultWorkspaceId: wid('new-default'),
+      previousDefaultWorkspaceId: wid('old-default'),
+    })
+    expect(model.getSnapshot()).toMatchObject({
+      defaultWorkspaceId: wid('new-default'),
+      previousDefaultWorkspaceId: wid('old-default'),
+    })
+
+    // Subsequent baseline without migration ids clears them cleanly.
+    baseline(model, [workspace('fresh')])
+    expect(model.getSnapshot().defaultWorkspaceId).toBeUndefined()
+    expect(model.getSnapshot().previousDefaultWorkspaceId).toBeUndefined()
+
+    // initializeDefault populates defaultWorkspaceId on snapshot.
+    await expect(model.initializeDefault()).resolves.toMatchObject({ ok: true })
+    expect(model.getSnapshot().defaultWorkspaceId).toBe(wid('default'))
+  })
+
+  it('maps default and legacy default Workspace titles to localized labels', () => {
+    expect(workspaceDisplayTitle(DEFAULT_WORKSPACE_DIRECTORY, 'Default workspace', 'Previous default workspace'))
+      .toBe('Default workspace')
+    expect(workspaceDisplayTitle(LEGACY_DEFAULT_WORKSPACE_TITLE, 'Default workspace', 'Previous default workspace'))
+      .toBe('Previous default workspace')
+    expect(workspaceDisplayTitle(LEGACY_DEFAULT_WORKSPACE_TITLE, '默认工作区', '旧默认工作区'))
+      .toBe('旧默认工作区')
+    expect(workspaceDisplayTitle(LEGACY_DEFAULT_WORKSPACE_TITLE, 'Default workspace'))
+      .toBe(LEGACY_DEFAULT_WORKSPACE_TITLE)
+    expect(workspaceDisplayTitle(LEGACY_DEFAULT_WORKSPACE_TITLE, 'Default workspace', ''))
+      .toBe(LEGACY_DEFAULT_WORKSPACE_TITLE)
+    expect(workspaceDisplayTitle('Custom', 'Default workspace', 'Previous default workspace'))
+      .toBe('Custom')
   })
 })

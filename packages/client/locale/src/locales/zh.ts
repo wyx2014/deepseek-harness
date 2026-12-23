@@ -33,6 +33,7 @@ export const zh = {
   'back': '返回',
   'brand.localBuild': 'TP Cowork',
   'workspace.defaultName': '默认工作区',
+  'workspace.legacyDefaultName': '旧默认工作区',
   'unknown': '未知',
   'none': '无',
   'truncated': '已截断',

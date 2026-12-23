@@ -68,6 +68,8 @@ ctx.workspaceRegistry.list() // shows the project, newest first
 
 首次成功登记会持久保存工作区身份。重复调用直接返回它，不再解析目录；改名保留该身份，删除登记也不会允许再次自动创建。目录或登记失败时，初始化状态保持未设置，可以重试。后续步骤失败前已创建的目录会保留在磁盘上。目录解析成功后，调用方取消操作不会回滚目录创建或登记。[历史首次使用决策](../../../.agents/notes/archived/feature/2026-09-20-default-workspace.md)说明这一生命周期。
 
+`reconcileLegacyDefault(options)` 将路径匹配已配置旧应用目录的活跃默认工作区迁移到目标目录。不匹配、未初始化、已删除或已迁移的默认工作区会以零 I/O 同步返回 `undefined`。命中旧默认工作区时，注册表创建或复用目标目录、将其置顶到 `workspaceIds` 首位、持久化 `defaultWorkspaceMigration`，并发出 `workspace/default-migrated` 事件。当旧工作区无任何会话（含持久化、已归档、子代理及实时会话）、目录内除系统元文件（`.DS_Store`、`desktop.ini`、`Thumbs.db`）外无实质文件、且所有 `registerLegacyDefaultRetentionGuard` 守卫均未要求保留时，执行无痕替换（`mode: 'replaced'`），从注册表移除旧记录并尽力清理空目录；否则保留旧工作区及其全部会话（`mode: 'archived'`），并在用户未自定义名称时将其改名为 `legacy-default-workspace`。目标目录准备失败仅记录警告并保留旧默认工作区，供下次启动重试。
+
 ### 将会话归入项目
 
 持久化 Session 删除经由等待完成的 `session-persistence/deleted` 事件移除其项目成员、置顶及归档条目，然后清除 header/path 索引。清理写入失败会使删除调用拒绝，消费方可保留可重试记录；缺失重试继续完成相同的成员关联清理。
@@ -117,7 +119,7 @@ Workspace 注册不意味着拥有其目录。未来的破坏性文件系统操�
 
 ### 持久形态
 
-注册表打开 `workspace` 领域（版本 2）：一张以 `WorkspaceId` 为键的 `workspaces` 表，加上一个持有 `workspaceIds`（权威显示顺序）、`archivedSessionIds`、`pinnedSessionIds`、可选的首次使用身份 `defaultWorkspaceId` 与可选 `pendingMutation` 标记的全局状态。归档与置顶集合存储会话 id 字符串，默认值为空，不包含逐项对象或时间戳；置顶数组把最近置顶的 id 放在前面。归档在同一次全局状态写入中清除置顶，但不改变 Workspace 成员关系。取消归档不做会话存在性探测，因为从集合中移除 id 不可能引入未知 id，而归档会在加入前校验会话。
+注册表打开 `workspace` 领域（版本 2）：一张以 `WorkspaceId` 为键的 `workspaces` 表，加上一个持有 `workspaceIds`（权威显示顺序）、`archivedSessionIds`、`pinnedSessionIds`、可选的首次使用身份 `defaultWorkspaceId`、可选的迁移摘要 `defaultWorkspaceMigration` 与可选 `pendingMutation` 标记的全局状态。归档与置顶集合存储会话 id 字符串，默认值为空，不包含逐项对象或时间戳；置顶数组把最近置顶的 id 放在前面。归档在同一次全局状态写入中清除置顶，但不改变 Workspace 成员关系。取消归档不做会话存在性探测，因为从集合中移除 id 不可能引入未知 id，而归档会在加入前校验会话。
 
 ### 生命周期
 

@@ -496,6 +496,35 @@ async create(path: string, title?: string): Promise<Workspace>
 initializeDefault(resolveDirectory: () => Promise<string>): Promise<Workspace | undefined>
 
 /**
+ * Read the durable record of the automatic legacy default Workspace migration.
+ * @returns the migration record when a migration occurred, or `undefined`.
+ */
+getDefaultWorkspaceMigration(): DefaultWorkspaceMigrationRecord | undefined
+
+/**
+ * Register a retention guard consulted before an empty legacy default
+ * Workspace is replaced and removed. Returning `true` or throwing keeps the
+ * legacy Workspace in archived mode.
+ * @param guard - predicate inspected during {@link reconcileLegacyDefault}.
+ * @returns disposer that unregisters the guard.
+ */
+registerLegacyDefaultRetentionGuard(guard: LegacyDefaultRetentionGuard): () => void
+
+/**
+ * Migrate an active legacy default Workspace to a replacement directory.
+ * Runs a synchronous zero-I/O fast path when no legacy directory matches,
+ * then serializes on the registry operation queue for idempotency. An empty
+ * legacy Workspace with no sessions, no substantive files, and no retaining
+ * guard is replaced and removed; any other legacy Workspace is kept intact
+ * with its sessions and renamed to `legacyTitle` unless the user renamed it.
+ * Target directory preparation failures log a warning and leave the legacy
+ * Workspace untouched so a subsequent startup can retry.
+ * @param options - legacy directory names and target directory resolver.
+ * @returns the persisted migration record, or `undefined` when no migration applied.
+ */
+reconcileLegacyDefault(options: ReconcileLegacyDefaultOptions): Promise<DefaultWorkspaceMigrationRecord | undefined>
+
+/**
  * Look up a workspace by id.
  * @param id - Workspace id.
  * @returns the workspace, or `undefined` when unknown.
@@ -596,6 +625,24 @@ Source: [`packages/workspace/workspace/src/index.ts`](../../packages/workspace/w
 <a id="workspace-events"></a>
 
 ### `workspace/*` events
+
+<a id="workspacedefault-migrated--emit"></a>
+
+#### `workspace/default-migrated` — emit
+
+Emitted after a legacy default Workspace has been migrated to the configured replacement directory and persisted in durable state.
+
+```ts cordis-catalog
+/**
+ * Emitted after a legacy default Workspace has been migrated to the
+ * configured replacement directory and persisted in durable state.
+ * @param record - Durable summary of the completed migration.
+ * @mode emit
+ */
+'workspace/default-migrated'(record: DefaultWorkspaceMigrationRecord): void
+```
+
+Source: [`packages/workspace/workspace/src/index.ts`](../../packages/workspace/workspace/src/index.ts)
 
 <a id="workspacesession-activity--waterfall"></a>
 

@@ -198,6 +198,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   private readonly selection = createSnapshotStore<MainSelection>(
     {}, { persist: { name: 'dsh.sessions.current' } },
   )
+  private acknowledgedDefaultWorkspaceId: WorkspaceId | undefined
   private mainReference: SessionReference | undefined
 
   /**
@@ -213,7 +214,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     private readonly directoryPicker: ClientRemote['directoryPicker'],
     private readonly workspaces: IWorkspaces,
     private readonly sessions: ISessions,
-    private readonly view: Pick<WorkspaceViewStoreActions, 'pinSessionOrder'>,
+    private readonly view: Pick<WorkspaceViewStoreActions, 'pinSessionOrder' | 'setGroupExpanded'>,
     private readonly notify: (toast: RowToast) => void,
   ) {
     super(ctx, 'uiWorkspace')
@@ -485,13 +486,35 @@ class UiWorkspaceService extends Service implements UiWorkspace {
 
   private async restoreSelection(workspaces: WorkspaceSnapshot, sessions: SessionListState): Promise<void> {
     const saved = this.selection.getSnapshot()
+    const summary = saved.sessionId === undefined ? undefined : sessions.byId[saved.sessionId]
+    const workspace = summary === undefined ? undefined
+      : workspaces.items.find(item => item.sessionIds.includes(summary.id))
+    const defaultId = workspaces.defaultWorkspaceId
+    const previousDefaultId = workspaces.previousDefaultWorkspaceId
+    if (defaultId !== undefined
+      && previousDefaultId !== undefined
+      && workspaces.items.some(item => item.workspaceId === defaultId)
+      && (this.acknowledgedDefaultWorkspaceId ?? readDefaultWorkspaceAck()) !== defaultId) {
+      this.acknowledgedDefaultWorkspaceId = defaultId
+      writeDefaultWorkspaceAck(defaultId)
+      const previousWorkspace = workspaces.items.find(item => item.workspaceId === previousDefaultId)
+      if (previousWorkspace !== undefined) this.view.setGroupExpanded(previousDefaultId, false)
+      const shouldSwitchToNewDefault = saved.subagentAddress === undefined && (
+        summary === undefined
+        || workspace?.workspaceId === previousDefaultId
+        || (workspace === undefined && previousWorkspace !== undefined && summary.cwd === previousWorkspace.path)
+      )
+      if (shouldSwitchToNewDefault) {
+        const navigation = AbortSignal.any([this.ctx.layout.beginNavigation(), this.lifetime.signal])
+        const sessionId = await this.connectWorkspace(defaultId)
+        if (!navigation.aborted) this.replaceMain(sessionId, navigation, 'preserve')
+        return
+      }
+    }
     if (saved.subagentAddress !== undefined) {
       this.replaceMain(saved.subagentAddress, this.lifetime.signal, 'preserve')
       return
     }
-    const summary = saved.sessionId === undefined ? undefined : sessions.byId[saved.sessionId]
-    const workspace = summary === undefined ? undefined
-      : workspaces.items.find(item => item.sessionIds.includes(summary.id))
     if (summary !== undefined && (!summary.blank || workspace === undefined)) {
       this.replaceMain(summary.id, this.lifetime.signal, 'preserve')
       return
@@ -671,6 +694,27 @@ function recentWorkspace(
     }
   }
   return selected
+}
+
+const DEFAULT_WORKSPACE_ACK_KEY = 'dsh.workspace.defaultAck'
+
+function readDefaultWorkspaceAck(): string | null {
+  if (typeof localStorage === 'undefined') return null
+  try {
+    return localStorage.getItem(DEFAULT_WORKSPACE_ACK_KEY)
+  } catch (_error: unknown) {
+    // Storage failures (private mode, blocked storage) behave as unacknowledged.
+    return null
+  }
+}
+
+function writeDefaultWorkspaceAck(workspaceId: WorkspaceId): void {
+  if (typeof localStorage === 'undefined') return
+  try {
+    localStorage.setItem(DEFAULT_WORKSPACE_ACK_KEY, workspaceId)
+  } catch (_error: unknown) {
+    // Storage failures skip persisting acknowledgement without interrupting startup navigation.
+  }
 }
 
 export { UiWorkspaceService }
