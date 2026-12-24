@@ -43,6 +43,7 @@ afterEach(() => {
   menu?.dispose()
   menu = undefined
   document.body.replaceChildren()
+  document.documentElement.removeAttribute('data-windows-titlebar-immersive')
   document.documentElement.lang = ''
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
@@ -140,4 +141,28 @@ it('restores a contenteditable selection before opening Edit with the keyboard',
   expect(document.activeElement).toBe(editor)
   expect(document.getSelection()!.toString()).toBe('itable')
   await vi.waitFor(() => { expect(buttons[1]!.getAttribute('aria-expanded')).toBe('false') })
+})
+
+it('hides the caption menu in immersive mode and restores it when the root attribute is removed', async () => {
+  menu = installWindowsMenu()
+  const host = document.querySelector('[data-windows-menu]')!
+  const css = host.shadowRoot!.querySelector('style')!.textContent ?? ''
+  const hostRuleIndex = css.indexOf(':host {')
+  const immersiveRule = ':host-context(html[data-windows-titlebar-immersive]) { display: none; }'
+  const immersiveRuleIndex = css.indexOf(immersiveRule)
+  expect(hostRuleIndex).toBeGreaterThanOrEqual(0)
+  expect(css).toContain('display: flex;')
+  expect(css).toContain('-webkit-app-region: no-drag;')
+  expect(immersiveRuleIndex).toBeGreaterThan(hostRuleIndex)
+  document.documentElement.setAttribute('data-windows-titlebar-immersive', '')
+  expect(document.documentElement.matches('html[data-windows-titlebar-immersive]')).toBe(true)
+  expect(document.querySelector('[data-windows-menu]')).toBe(host)
+  document.documentElement.lang = 'zh-CN'
+  menu.update()
+  document.documentElement.removeAttribute('data-windows-titlebar-immersive')
+  expect(document.documentElement.matches('html[data-windows-titlebar-immersive]')).toBe(false)
+  const button = host.shadowRoot!.querySelector('button')!
+  button.click()
+  expect(invoke).toHaveBeenCalledWith(DESKTOP_IPC.windowsMenu, 'application', 0, 0)
+  await vi.waitFor(() => { expect(button.getAttribute('aria-expanded')).toBe('false') })
 })

@@ -985,6 +985,39 @@ describe('desktop main startup', () => {
     expect(harness.menu.setApplicationMenu).toHaveBeenCalledOnce()
   })
 
+  it.each(['win32', 'linux'] as const)('forwards transparent and opaque titleBarOverlay colors without stripping alpha on %s', async (platform) => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue(platform)
+    await import('../src/main.ts')
+    await harness.preparing.promise
+    const window = harness.windows[0]!
+    const listener = harness.ipcOn.mock.calls.find(([channel]) => channel === DESKTOP_IPC.windowsAppearance)![1]
+    const event = { sender: window.webContents, senderFrame: window.webContents.mainFrame }
+    listener(event, 'en', 'rgba(0, 0, 0, 0)', 'rgba(255, 255, 255, 1)')
+    expect(window.setTitleBarOverlay).toHaveBeenLastCalledWith({
+      color: 'rgba(0, 0, 0, 0)',
+      symbolColor: 'rgba(255, 255, 255, 1)',
+    })
+    listener(event, 'en', '#00000000', '#0f1115')
+    expect(window.setTitleBarOverlay).toHaveBeenLastCalledWith({
+      color: '#00000000',
+      symbolColor: '#0f1115',
+    })
+    listener(event, 'en', 'rgba(15, 17, 21, 0.5)', 'rgba(249, 250, 251, 1)')
+    expect(window.setTitleBarOverlay).toHaveBeenLastCalledWith({
+      color: 'rgba(15, 17, 21, 0.5)',
+      symbolColor: 'rgba(249, 250, 251, 1)',
+    })
+    listener(event, 'en', 'rgba(249, 250, 251, 1)', 'rgba(15, 17, 21, 1)')
+    expect(window.setTitleBarOverlay).toHaveBeenLastCalledWith({
+      color: 'rgba(249, 250, 251, 1)',
+      symbolColor: 'rgba(15, 17, 21, 1)',
+    })
+    window.setTitleBarOverlay.mockClear()
+    listener(event, 'en', '', 'rgba(15, 17, 21, 1)')
+    listener(event, 'en', 'rgba(0, 0, 0, 0)', 'not-a-color')
+    expect(window.setTitleBarOverlay).not.toHaveBeenCalled()
+  })
+
   it('maps Windows caption menus to localized native commands and rejects foreign popup requests', async () => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('win32')
     await import('../src/main.ts')
